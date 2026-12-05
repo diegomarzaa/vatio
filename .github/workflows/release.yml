@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PY_VER="$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' vatio/__init__.py)"
+          echo "Tag: $TAG_VER | Package: $PY_VER"
+          test "$TAG_VER" = "$PY_VER"
+
+      - name: Install build & test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-gi-cairo python3-cairo python3-build \
+            python3-setuptools python3-wheel \
+            gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-notify-0.7 \
+            dpkg-dev nodejs appstream desktop-file-utils
+
+      - name: Run tests & build artifacts
+        run: |
+          rm -rf dist
+          /usr/bin/python3 -m unittest discover -s tests -v
+          ./packaging/deb/build-deb.sh
+          ./packaging/ego/pack.sh
+          /usr/bin/python3 -m build --no-isolation --outdir dist/
+          (cd dist && sha256sum *.deb *.shell-extension.zip *.whl *.tar.gz > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.deb
+            dist/*.shell-extension.zip
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS

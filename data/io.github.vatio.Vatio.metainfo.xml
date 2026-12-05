@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.vatio.Vatio</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Vatio</name>
+  <summary>Reversible battery-saving profiles for GNOME</summary>
+  <description>
+    <p>
+      Vatio extends battery life on Linux laptops running GNOME without permanent system
+      modifications or complex daemons. Every optimization lives in runtime state and restores
+      cleanly on switch or reboot.
+    </p>
+    <ul>
+      <li>Freeze (0% CPU) or CPU-throttle background apps via Linux cgroups v2</li>
+      <li>Automatically group and pause Docker Compose stacks</li>
+      <li>Protect active calls, audio playback, full-screen media, builds, and SSH sessions</li>
+      <li>Monitor discrete GPU wakeups, abnormal power spikes, low RAM, and app crashes</li>
+      <li>Apply volatile kernel and hardware power tweaks through a minimal Polkit helper</li>
+      <li>Integrate seamlessly with GNOME Quick Settings, CLI, and terminal AI assistants</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.vatio.Vatio.desktop</launchable>
+  <url type="homepage">https://github.com/diegomarzaa/vatio</url>
+  <url type="bugtracker">https://github.com/diegomarzaa/vatio/issues</url>
+  <developer id="io.github.diegomarzaa">
+    <name>Diego Marzá Fuertes</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>Settings</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>vatio</binary>
+    <dbus type="user">io.github.Vatio</dbus>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Overview showing live battery draw, quick actions, top impact apps, and 1-hour power curve</caption>
+      <image>https://raw.githubusercontent.com/diegomarzaa/vatio/main/docs/media/overview-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Reversible power profiles with 30-day average wattage comparison</caption>
+      <image>https://raw.githubusercontent.com/diegomarzaa/vatio/main/docs/media/profiles-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Per-app sleep/throttle controls and grouped Docker Compose stacks</caption>
+      <image>https://raw.githubusercontent.com/diegomarzaa/vatio/main/docs/media/apps-docker-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Automation rules and hardware battery charge threshold</caption>
+      <image>https://raw.githubusercontent.com/diegomarzaa/vatio/main/docs/media/automation-dark.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.2.0" date="2026-12-05">
+      <description>
+        <p>Quick Settings-first redesign, full English default, Keep Awake modes, multi-hardware support, and native .deb/AUR/EGO packaging.</p>
+      </description>
+    </release>
+  </releases>
+</component>

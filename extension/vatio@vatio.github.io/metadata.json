@@ -1,0 +1,8 @@
+{
+  "uuid": "vatio@vatio.github.io",
+  "name": "Vatio",
+  "description": "Reversible battery-saving profiles for GNOME: freeze or CPU-throttle apps, group and pause Docker containers, keep awake, and apply volatile power tweaks. Requires the vatio companion daemon and app.",
+  "shell-version": ["46", "47", "48"],
+  "url": "https://github.com/diegomarzaa/vatio",
+  "version-name": "0.2.0"
+}

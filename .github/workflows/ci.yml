@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime & validation packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-gi python3-gi-cairo python3-cairo \
+            gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-notify-0.7 \
+            desktop-file-utils appstream libxml2-utils dpkg-dev nodejs
+
+      - name: Syntax check & unit tests
+        run: |
+          /usr/bin/python3 -m py_compile vatio/*.py vatio/ui/*.py tests/*.py system/vatio-helper
+          /usr/bin/python3 -m unittest discover -s tests -v
+          node --input-type=module --check < extension/vatio@vatio.github.io/extension.js
+
+      - name: Validate desktop, AppStream & Polkit metadata
+        run: |
+          sed 's|@BIN@|/usr/bin/vatio|g' data/io.github.vatio.Vatio.desktop.in > /tmp/vatio.desktop
+          desktop-file-validate /tmp/vatio.desktop
+          appstreamcli validate --no-net data/io.github.vatio.Vatio.metainfo.xml
+          xmllint --noout system/io.github.vatio.helper.policy.in data/io.github.vatio.Vatio.metainfo.xml
+
+      - name: Build .deb & GNOME extension zip
+        run: |
+          ./packaging/deb/build-deb.sh
+          ./packaging/ego/pack.sh
+          dpkg-deb --info dist/vatio_*.deb
+          dpkg-deb --contents dist/vatio_*.deb

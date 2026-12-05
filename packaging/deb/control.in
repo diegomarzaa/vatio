@@ -1,0 +1,16 @@
+Package: vatio
+Version: @VERSION@
+Section: utils
+Priority: optional
+Architecture: all
+Maintainer: Diego Marzá Fuertes <diegomarzafuertes@gmail.com>
+Homepage: https://github.com/diegomarzaa/vatio
+Depends: python3 (>= 3.10), python3-gi, python3-gi-cairo, python3-cairo, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), gir1.2-notify-0.7, polkitd | policykit-1, systemd
+Recommends: gnome-shell (>= 46), iw, pulseaudio-utils
+Suggests: docker.io | podman
+Enhances: gnome-shell
+Description: Reversible battery-saving profiles for GNOME
+ Vatio reduces laptop power draw cleanly through GNOME Quick Settings,
+ a GTK 4 / Libadwaita control center, a CLI, and an optional terminal AI assistant.
+ Every action (cgroup app sleep/throttling, Docker Compose stack pausing, and
+ kernel/sysfs power tweaks) is temporary and restores cleanly on profile switch or reboot.

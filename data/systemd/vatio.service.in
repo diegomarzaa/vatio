@@ -1,0 +1,18 @@
+[Unit]
+Description=Vatio: reversible battery-saving profiles
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=io.github.Vatio
+ExecStart=@BIN@
+Restart=on-failure
+RestartSec=5
+Slice=app.slice
+Nice=10
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=graphical-session.target

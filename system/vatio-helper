@@ -1,0 +1,223 @@
+#!/usr/bin/python3 -I
+"""Privileged helper for Vatio. Only accepts a closed allowlist of kernel/sysfs tweaks.
+
+Usage: vatio-helper set key=value [key=value ...]
+Everything writes to volatile sysfs/procfs paths (a reboot restores firmware defaults).
+Per-device settings (PCI, USB) snapshot originals in /run/vatio (tmpfs) for exact restoration.
+Output: JSON {key: null | "error"}.
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+
+RUN = "/run/vatio"
+FIXED = {
+    "audio_powersave": ("/sys/module/snd_hda_intel/parameters/power_save", {"0", "1"}),
+    "nmi_watchdog": ("/proc/sys/kernel/nmi_watchdog", {"0", "1"}),
+    "dirty_writeback": ("/proc/sys/vm/dirty_writeback_centisecs", {"500", "1500", "3000", "6000"}),
+    "pcie_aspm": ("/sys/module/pcie_aspm/parameters/policy",
+                  {"default", "performance", "powersave", "powersupersave"}),
+}
+EPP = {"power", "balance_power", "balance_performance", "performance"}
+# PCI Runtime PM exclusions (matching TLP safety exclusions):
+# 0x06 bridges (host, ISA, PCI), 0x0806 IOMMU, 0x02 network, 0x01 storage (NVMe/SATA),
+# 0x03 displays/GPUs (managed by GPU drivers), 0x0c03 USB controllers (xhci).
+PCI_SKIP_CLASS = ("0x06", "0x0806", "0x02", "0x01", "0x03", "0x0c03")
+PCI_SKIP_DRIVER = {
+    "mei_me", "nouveau", "radeon", "amdgpu", "nvidia", "i915", "xe",
+    "xhci_hcd", "nvme", "ahci", "thunderbolt",
+}
+IW_CANDIDATES = ("/usr/sbin/iw", "/usr/bin/iw", "/sbin/iw")
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(value)
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def is_hid(usbdev):
+    """True if the USB device exposes an HID interface (mouse, keyboard, etc.)."""
+    for cls in glob.glob(f"{usbdev}/*/bInterfaceClass"):
+        try:
+            if read(cls) == "03":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def pci_candidates():
+    out = []
+    for d in glob.glob("/sys/bus/pci/devices/*"):
+        try:
+            cls = read(f"{d}/class")
+        except OSError:
+            continue
+        drv = os.path.basename(os.path.realpath(f"{d}/driver")) if os.path.exists(f"{d}/driver") else ""
+        if cls.startswith(PCI_SKIP_CLASS) or drv in PCI_SKIP_DRIVER:
+            continue
+        if os.path.exists(f"{d}/power/control"):
+            out.append(f"{d}/power/control")
+    return out
+
+
+def per_device(key, paths, value):
+    """Set 'auto' on paths while saving original values; restore originals when turned off."""
+    os.makedirs(RUN, mode=0o755, exist_ok=True)
+    store = f"{RUN}/{key}.json"
+    if value == "on":
+        saved = {}
+        if os.path.exists(store):
+            with open(store) as f:
+                saved = json.load(f)
+        for p in paths:
+            try:
+                saved.setdefault(p, read(p))
+                write(p, "auto")
+            except OSError:
+                pass
+        with open(store, "w") as f:
+            json.dump(saved, f)
+        os.chmod(store, 0o644)
+    else:
+        if not os.path.exists(store):
+            return None
+        with open(store) as f:
+            saved = json.load(f)
+        for p, v in saved.items():
+            try:
+                write(p, v)
+            except OSError:
+                pass
+        os.remove(store)
+    return None
+
+
+def _charge_limit_paths():
+    paths = []
+    for end_path in sorted(glob.glob("/sys/class/power_supply/*/charge_control_end_threshold")):
+        sup_dir = os.path.dirname(end_path)
+        try:
+            if read(f"{sup_dir}/type") != "Battery":
+                continue
+            if os.path.exists(f"{sup_dir}/scope") and read(f"{sup_dir}/scope") == "Device":
+                continue
+        except OSError:
+            continue
+        paths.append(end_path)
+    return paths
+
+
+def set_one(key, value):
+    if key == "boost":
+        if value not in ("0", "1"):
+            return "value not allowed"
+        amd = "/sys/devices/system/cpu/cpufreq/boost"
+        intel = "/sys/devices/system/cpu/intel_pstate/no_turbo"
+        if os.path.exists(amd):
+            write(amd, value)
+            return None
+        if os.path.exists(intel):
+            write(intel, "0" if value == "1" else "1")
+            return None
+        return "turbo boost control not supported"
+    if key in FIXED:
+        path, allowed = FIXED[key]
+        if value not in allowed:
+            return "value not allowed"
+        write(path, value)
+        if key == "audio_powersave":
+            ctl = "/sys/module/snd_hda_intel/parameters/power_save_controller"
+            if os.path.exists(ctl):
+                write(ctl, "Y" if value == "1" else "N")
+        return None
+    if key == "charge_limit":
+        if not value.isdigit() or not 50 <= int(value) <= 100:
+            return "value not allowed"
+        paths = _charge_limit_paths()
+        if not paths:
+            return "charge limit not supported on this laptop"
+        target = int(value)
+        for end_path in paths:
+            sup_dir = os.path.dirname(end_path)
+            start_path = f"{sup_dir}/charge_control_start_threshold"
+            if os.path.exists(start_path):
+                if target == 100:
+                    write(end_path, "100")
+                    write(start_path, "0")
+                else:
+                    try:
+                        cur_start = int(read(start_path))
+                    except (OSError, ValueError):
+                        cur_start = None
+                    if cur_start is not None and cur_start >= target:
+                        write(start_path, str(max(0, target - 5)))
+                    write(end_path, value)
+            else:
+                write(end_path, value)
+        return None
+    if key == "max_freq_pct":
+        if not value.isdigit() or not 20 <= int(value) <= 100:
+            return "value not allowed"
+        for cpu in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq"):
+            mx, mn = int(read(f"{cpu}/cpuinfo_max_freq")), int(read(f"{cpu}/cpuinfo_min_freq"))
+            write(f"{cpu}/scaling_max_freq", str(max(mn, mx * int(value) // 100)))
+        return None
+    if key == "epp":
+        if value not in EPP:
+            return "value not allowed"
+        for p in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/energy_performance_preference"):
+            write(p, value)
+        return None
+    if key == "pci_runtime_pm":
+        if value not in ("on", "off"):
+            return "value not allowed"
+        return per_device(key, pci_candidates(), value)
+    if key == "usb_autosuspend":
+        if value not in ("on", "off"):
+            return "value not allowed"
+        devs = [d for d in glob.glob("/sys/bus/usb/devices/[0-9]*") if ":" not in os.path.basename(d)
+                and os.path.exists(f"{d}/power/control") and not is_hid(d)]
+        return per_device(key, [f"{d}/power/control" for d in devs], value)
+    if key == "wifi_powersave":
+        if value not in ("on", "off"):
+            return "value not allowed"
+        iw = next((p for p in IW_CANDIDATES if os.access(p, os.X_OK)), None)
+        if not iw:
+            return "iw binary not installed"
+        ifaces = [p.split("/")[4] for p in glob.glob("/sys/class/net/*/wireless")]
+        if not ifaces:
+            return "no Wi-Fi interface found"
+        for iface in ifaces:
+            r = subprocess.run([iw, "dev", iface, "set", "power_save", value],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                return (r.stderr or "iw failed").strip()
+        return None
+    return "key not allowed"
+
+
+def main():
+    if len(sys.argv) < 3 or sys.argv[1] != "set":
+        print(json.dumps({"error": "usage: vatio-helper set key=value ..."}))
+        return 2
+    out = {}
+    for arg in sys.argv[2:]:
+        key, _, value = arg.partition("=")
+        try:
+            out[key] = set_one(key, value)
+        except OSError as e:
+            out[key] = e.strerror or str(e)
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

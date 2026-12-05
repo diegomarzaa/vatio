@@ -1,0 +1,66 @@
+/* Theme-adaptive styles for GNOME Shell 46+ (light & dark themes). */
+.vatio-summary { font-weight: bold; }
+.vatio-notice { color: #e5a50a; font-weight: 600; }
+.vatio-notice-icon { color: #e5a50a; margin-right: 4px; }
+.vatio-hint { opacity: 0.65; font-size: 0.88em; margin: 0 8px; }
+.vatio-impact-high { color: #e5a50a; font-weight: bold; opacity: 1; }
+.vatio-panel-label { margin-left: 4px; }
+.vatio-panel-qs-label { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.vatio-app-label { max-width: 155px; }
+.vatio-docker-label { max-width: 190px; }
+.vatio-scroll { max-height: 220px; }
+.vatio-sub-indent { margin-left: 14px; }
+
+.vatio-edit {
+    padding: 3px 6px;
+    border-radius: 99px;
+    border: 1px solid transparent;
+}
+.vatio-edit:hover, .vatio-edit:focus {
+    background-color: rgba(127, 127, 127, 0.22);
+}
+
+.vatio-badge {
+    border-radius: 99px;
+    padding: 1px 7px;
+    font-size: 0.8em;
+    font-weight: 600;
+    background-color: rgba(46, 194, 126, 0.25);
+    margin: 0 6px;
+}
+
+.vatio-preview {
+    padding: 4px 12px 6px 26px;
+    max-width: 340px;
+}
+
+.vatio-chip {
+    border-radius: 99px;
+    padding: 3px 9px;
+    spacing: 5px;
+    font-size: 0.86em;
+    background-color: rgba(127, 127, 127, 0.16);
+}
+.vatio-chip-icon { margin-right: 4px; }
+.vatio-chip-sleep { background-color: rgba(53, 132, 228, 0.26); }
+.vatio-chip-throttle { background-color: rgba(229, 165, 10, 0.26); }
+.vatio-chip-warn { background-color: rgba(224, 27, 36, 0.24); }
+.vatio-chip-docker { background-color: rgba(145, 65, 172, 0.26); }
+.vatio-chip-system { background-color: rgba(46, 194, 126, 0.22); }
+.vatio-chip-energy { background-color: rgba(46, 194, 126, 0.36); font-weight: bold; }
+
+.vatio-seg { spacing: 2px; margin-left: 6px; }
+.vatio-seg-btn {
+    padding: 3px 7px;
+    border-radius: 99px;
+    border: 1px solid transparent;
+    opacity: 0.6;
+}
+.vatio-seg-btn:hover, .vatio-seg-btn:focus {
+    background-color: rgba(127, 127, 127, 0.22);
+    opacity: 0.95;
+}
+.vatio-seg-on { opacity: 1; }
+.vatio-seg-awake { background-color: rgba(127, 127, 127, 0.28); }
+.vatio-seg-throttle { background-color: rgba(229, 165, 10, 0.35); border-color: rgba(229, 165, 10, 0.55); }
+.vatio-seg-sleep { background-color: rgba(53, 132, 228, 0.42); border-color: rgba(53, 132, 228, 0.65); }

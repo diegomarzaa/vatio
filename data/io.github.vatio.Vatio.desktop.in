@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=Vatio
+GenericName=Battery Power Manager
+Comment=Reversible battery-saving profiles for GNOME
+Comment[es]=Perfiles de ahorro de batería reversibles para GNOME
+Exec=@BIN@ settings
+Icon=vatio
+Terminal=false
+StartupNotify=true
+StartupWMClass=io.github.vatio.Vatio
+Categories=Settings;HardwareSettings;GTK;
+Keywords=battery;power;energy;saver;thermal;batería;energía;ahorro;
+Actions=Assistant;Restore;
+
+[Desktop Action Assistant]
+Name=AI Assistant
+Name[es]=Asistente
+Exec=@BIN@ ask
+
+[Desktop Action Restore]
+Name=Restore All
+Name[es]=Restaurar todo
+Exec=@BIN@ restore

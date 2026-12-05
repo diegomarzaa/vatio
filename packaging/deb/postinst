@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+  systemctl --global enable vatio.service >/dev/null 2>&1 || true
+  update-desktop-database -q /usr/share/applications 2>/dev/null || true
+  gtk-update-icon-cache -q /usr/share/icons/hicolor 2>/dev/null || true
+  echo "Vatio installed. To enable the GNOME Shell extension for your current session:"
+  echo "  gnome-extensions enable vatio@vatio.github.io"
+  echo "Then log out and back in (or press Alt+F2, type r, and press Enter on X11)."
+fi

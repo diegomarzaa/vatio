@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug in Vatio, its GNOME Shell extension, or the system helper
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Vatio Quick Settings / App...
+        2. Click...
+        3. Observe...
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Ubuntu 24.04 · GNOME 46 · Wayland · ThinkPad X1 / ASUS..."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostics (if relevant)
+      description: Output of `vatio status --json` or `journalctl --user -u vatio.service -n 50`
+      render: shell

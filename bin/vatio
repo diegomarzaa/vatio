@@ -1,0 +1,6 @@
+#!/bin/sh
+# Launcher: prefers system Python (which provides GTK4/Libadwaita GI bindings).
+DIR="$(dirname "$(readlink -f "$0")")/.."
+PY="/usr/bin/python3"
+[ -x "$PY" ] || PY="python3"
+PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}" exec "$PY" -m vatio "$@"

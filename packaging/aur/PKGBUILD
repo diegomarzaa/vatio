@@ -1,0 +1,61 @@
+# Maintainer: Diego Marzá Fuertes <diegomarzafuertes@gmail.com>
+pkgname=vatio
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Reversible battery-saving profiles for GNOME"
+arch=('any')
+url="https://github.com/diegomarzaa/vatio"
+license=('GPL-3.0-or-later')
+depends=(
+  'python>=3.10'
+  'python-gobject'
+  'python-cairo'
+  'gtk4'
+  'libadwaita>=1.5'
+  'libnotify'
+  'polkit'
+  'systemd'
+)
+optdepends=(
+  'gnome-shell: panel / Quick Settings extension integration'
+  'iw: Wi-Fi power saving tweak'
+  'libpulse: audio playback guard'
+  'docker: container stack pausing'
+)
+makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  python -m build --wheel --no-isolation
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  python -m installer --destdir="$pkgdir" dist/*.whl
+
+  install -Dm755 system/vatio-helper "$pkgdir/usr/lib/vatio/vatio-helper"
+  install -dm755 "$pkgdir/usr/share/polkit-1/actions"
+  sed 's|@HELPER@|/usr/lib/vatio/vatio-helper|g' system/io.github.vatio.helper.policy.in \
+    > "$pkgdir/usr/share/polkit-1/actions/io.github.vatio.helper.policy"
+  chmod 644 "$pkgdir/usr/share/polkit-1/actions/io.github.vatio.helper.policy"
+
+  install -dm755 "$pkgdir/usr/lib/systemd/user" "$pkgdir/usr/share/dbus-1/services" \
+    "$pkgdir/usr/share/applications" "$pkgdir/usr/lib/systemd/user-preset"
+  sed 's|@BIN@|/usr/bin/vatio|g' data/systemd/vatio.service.in > "$pkgdir/usr/lib/systemd/user/vatio.service"
+  sed 's|@BIN@|/usr/bin/vatio|g' data/systemd/io.github.Vatio.service.in > "$pkgdir/usr/share/dbus-1/services/io.github.Vatio.service"
+  sed 's|@BIN@|/usr/bin/vatio|g' data/io.github.vatio.Vatio.desktop.in > "$pkgdir/usr/share/applications/io.github.vatio.Vatio.desktop"
+
+  install -Dm644 data/systemd/90-vatio.preset "$pkgdir/usr/lib/systemd/user-preset/90-vatio.preset"
+  install -Dm644 data/io.github.vatio.Vatio.metainfo.xml "$pkgdir/usr/share/metainfo/io.github.vatio.Vatio.metainfo.xml"
+  install -Dm644 data/vatio.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/vatio.svg"
+
+  install -dm755 "$pkgdir/usr/share/gnome-shell/extensions/vatio@vatio.github.io/icons"
+  install -m644 extension/vatio@vatio.github.io/*.js extension/vatio@vatio.github.io/*.json extension/vatio@vatio.github.io/*.css \
+    "$pkgdir/usr/share/gnome-shell/extensions/vatio@vatio.github.io/"
+  install -m644 extension/vatio@vatio.github.io/icons/*-symbolic.svg \
+    "$pkgdir/usr/share/gnome-shell/extensions/vatio@vatio.github.io/icons/"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
