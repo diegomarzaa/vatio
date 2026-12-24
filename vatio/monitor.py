@@ -42,8 +42,11 @@ class Monitor:
         self.power = deque(maxlen=720)          # (ts, watts, profile) ~1h at 5s
         self.last_cpu = {}                      # key -> (ts, usec)
         self.last_ctxt = {}                     # key -> (ts, switches)
+        self.last_io = {}                       # key -> (ts, bytes)
         self.cpu_pct = {}                       # key -> % of one core
         self.wakeups_s = {}                     # key -> voluntary context switches / s
+        self.io_rate_bps = {}                   # key -> disk/io bytes per second
+        self.est_watts = {}                     # key -> estimated watts
         self.impact_score = {}                  # key -> composite energy impact score
         self.impact_tier = {}                   # key -> high | medium | low
         self.focus = {}                         # key -> last focused ts
@@ -87,12 +90,21 @@ class Monitor:
                 self.wakeups_s[key] = max(0.0, (g["ctxt_switches"] - prev_c[1]) / (now - prev_c[0]))
             self.last_ctxt[key] = (now, g["ctxt_switches"])
 
+            prev_io = self.last_io.get(key)
+            io_b = g.get("io_bytes", 0)
+            if prev_io and now > prev_io[0]:
+                self.io_rate_bps[key] = max(0.0, (io_b - prev_io[1]) / (now - prev_io[0]))
+            self.last_io[key] = (now, io_b)
+
             cpu = self.cpu_pct.get(key, 0.0)
             wake = self.wakeups_s.get(key, 0.0)
             score = cpu + wake / 80.0 + (25.0 if key in dgpu_users else 0.0)
             self.impact_score[key] = score
             self.impact_tier[key] = "high" if score >= 15 else ("medium" if score >= 3 else "low")
         self.units_ts = now
+
+    def io_busy_keys(self, threshold_bps=256 * 1024):
+        return {k for k, rate in self.io_rate_bps.items() if rate >= threshold_bps}
 
     def sample_containers(self):
         self.containers = core.list_containers()
@@ -147,8 +159,8 @@ class Monitor:
             if m["alert_dgpu"] and now - self.dgpu_since > 45 and self._can("dgpu", 20):
                 vendor = self.dgpu.get("vendor", "Discrete")
                 who = ", ".join(app_label(u.lower()) for u in self.dgpu["users"]) or "a system process"
-                acts = [(f"Sleep {app_label(u.lower())}", {"type": "freeze", "app": u.lower()})
-                        for u in self.dgpu["users"][:2] if u.lower() in self.groups]
+                sleepable = [u.lower() for u in self.dgpu["users"] if u.lower() in self.groups][:2]
+                acts = [(f"Sleep {app_label(u)}", {"type": "freeze", "app": u}) for u in sleepable]
                 ev.append({"type": "dgpu", "title": f"{vendor} GPU is awake on battery",
                            "body": f"Used by: {who}. Usually adds 5–8 W.", "actions": acts})
         else:
@@ -205,12 +217,17 @@ class Monitor:
 
     def idle_apps(self, cfg, profile, minutes):
         protected = set(cfg.get("protected_apps", [])) | set(profile.get("keep_apps", []))
-        lim = time.time() - minutes * 60
+        per_app = cfg.get("app_idle_timeouts") or {}
+        now = time.time()
         out = []
         for k, g in self.groups.items():
             if g["kind"] != "app" or g["frozen"] or k in protected:
                 continue
-            if self.focus.get(k, 0) < lim and k in self.focus:
+            app_mins = per_app.get(k, minutes)
+            if not app_mins or app_mins <= 0:
+                continue
+            lim = now - app_mins * 60
+            if k in self.focus and self.focus.get(k, 0) < lim:
                 out.append(k)
         return out
 

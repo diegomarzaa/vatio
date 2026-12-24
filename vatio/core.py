@@ -1,8 +1,9 @@
-"""Core power/process engine: sysfs telemetry, cgroup apps, Docker, and reversible profiles.
+"""Core power/process engine: sysfs/UPower telemetry, systemd cgroups, containers, and reversible profiles.
 
-Sleep = writing 1 to cgroup.freeze on the app's cgroup: 0% CPU while preserving all memory/state.
-Throttle = CPUQuota cap via systemd user properties (app stays responsive). Containers pause with
-`docker pause` (same kernel freezer mechanism). Nothing persists across a reboot.
+Sleep = systemd FreezeUnit (fallback cgroup.freeze): 0% CPU while preserving memory/state.
+Efficiency = systemd CPUWeight=idle (+ optional E-core pinning): runs only when CPU is otherwise idle.
+Throttle = systemd CPUQuota cap (app stays responsive).
+Containers pause via Docker/Podman (same kernel freezer mechanism). Nothing persists across reboot.
 """
 
 import json
@@ -15,9 +16,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from vatio import tweaks
-from vatio.config import (EMPTY_STATE, HISTORY_FILE, LEVELS, append_jsonl, boot_id, find_profile,
-                          load_config, normalize_level, state_lock)
+from vatio.config import (
+    EMPTY_STATE, HISTORY_FILE, LEVELS, append_jsonl, boot_id, find_profile,
+    load_config, normalize_level, state_lock,
+)
 from vatio.names import app_label
+from vatio.providers.base import dbus_call, dbus_get_all
+from vatio.providers.containers import ContainerProvider, group_containers
+from vatio.providers.dgpu import DGPUProvider, dgpu_paths as _dgpu_paths, dgpu_users
+from vatio.providers.radios import bluetooth_connected_devices
+from vatio.providers.systemd_apps import SystemdAppProvider
 
 UID = os.getuid()
 USER_CG = Path(f"/sys/fs/cgroup/user.slice/user-{UID}.slice/user@{UID}.service")
@@ -43,14 +51,13 @@ WORK_EXES = {
     "cc1", "cc1plus", "ld", "lld", "make", "ninja", "cmake", "pytest", "jest", "vitest",
     "webpack", "vite", "esbuild", "docker-buildx", "apt", "dpkg", "flatpak", "dnf", "dnf5",
     "rpm", "pacman", "yay", "paru", "zypper", "nix", "podman", "go", "pip", "uv", "npm",
-    "pnpm", "yarn", "codex", "claude",
+    "pnpm", "yarn", "codex", "claude", "aria2c", "curl", "wget", "rclone",
 }
+PRINT_APPS = {"evince", "papers", "okular", "libreoffice", "soffice.bin", "chrome", "firefox", "chromium", "cups"}
 
-VENDOR_NAMES = {
-    "0x10de": "NVIDIA",
-    "0x1002": "AMD",
-    "0x8086": "Intel",
-}
+_systemd = SystemdAppProvider()
+_containers = ContainerProvider()
+_dgpu = DGPUProvider()
 
 
 # ---------------------------------------------------------------- helpers
@@ -100,6 +107,21 @@ def _cg_cpu_usec(path):
     return 0
 
 
+def _pid_io_bytes(pid):
+    """Sum of /proc/<pid>/io read_bytes + write_bytes for transfer detection."""
+    txt = _read(f"/proc/{pid}/io", "")
+    if not txt:
+        return 0
+    total = 0
+    for line in txt.splitlines():
+        if line.startswith(("read_bytes:", "write_bytes:")):
+            try:
+                total += int(line.split(":", 1)[1].strip())
+            except ValueError:
+                pass
+    return total
+
+
 def _pid_ctxt(pid):
     """Voluntary context switches (approximation of wakeups per second)."""
     try:
@@ -134,18 +156,20 @@ def _flatpak_app_id(unit_name):
     return app_id or None
 
 
-# ---------------------------------------------------------------- apps (cgroups)
+# ---------------------------------------------------------------- apps (cgroups + systemd)
 
 @dataclass
 class Unit:
-    name: str              # cgroup name (e.g. app-gnome-firefox-12345.scope)
+    name: str              # cgroup/unit name (e.g. app-gnome-firefox-12345.scope)
     path: str
     key: str               # stable app/service identifier (executable, Flatpak ID, or service)
     kind: str              # app | service
     pids: list = field(default_factory=list)
     frozen: bool = False
+    efficient: bool = False
     cpu_usec: int = 0
     mem_bytes: int = 0
+    io_bytes: int = 0
     ctxt_switches: int = 0
     shared: set = field(default_factory=set)   # other apps living in the same cgroup (e.g. via xdg-open)
 
@@ -182,11 +206,15 @@ def scan_units():
                 pidset = set(pids)
                 # Roots: processes whose parent is outside this cgroup. Distinct roots = shared cgroup.
                 shared = {exes[p] for p in cands if stats[p][0] not in pidset and exes[p]} - {key}
-            units.append(Unit(name=n, path=str(d), key=key, kind=kind, pids=pids, shared=shared,
-                              frozen=_read(d / "cgroup.freeze") == "1",
-                              cpu_usec=_cg_cpu_usec(d),
-                              mem_bytes=int(_read(d / "memory.current", "0") or 0),
-                              ctxt_switches=sum(_pid_ctxt(p) for p in pids)))
+            units.append(Unit(
+                name=n, path=str(d), key=key, kind=kind, pids=pids, shared=shared,
+                frozen=_read(d / "cgroup.freeze") == "1",
+                efficient=_read(d / "cpu.idle") == "1",
+                cpu_usec=_cg_cpu_usec(d),
+                mem_bytes=int(_read(d / "memory.current", "0") or 0),
+                io_bytes=sum(_pid_io_bytes(p) for p in pids),
+                ctxt_switches=sum(_pid_ctxt(p) for p in pids),
+            ))
     return units
 
 
@@ -206,39 +234,41 @@ def unit_of_pid(pid):
     return None
 
 
-def freeze_unit_path(path, frozen):
-    try:
-        Path(path, "cgroup.freeze").write_text("1" if frozen else "0")
-        return None
-    except OSError as e:
-        return str(e)
+def freeze_unit_path(path, frozen, unit_name=None):
+    """Freeze/thaw via systemd FreezeUnit/ThawUnit (falls back to raw cgroup.freeze)."""
+    name = unit_name or Path(path).name
+    return _systemd.freeze(name, path) if frozen else _systemd.thaw(name, path)
 
 
 def apps_grouped(units=None):
-    """key -> {key, kind, units[], frozen(all), cpu_usec, mem, ctxt_switches, shared}"""
+    """key -> {key, kind, units[], frozen(all), efficient(all), cpu_usec, mem, io_bytes, ctxt_switches, shared}"""
     out = {}
     for u in units if units is not None else scan_units():
-        g = out.setdefault(u.key, {"key": u.key, "kind": u.kind, "units": [], "cpu_usec": 0, "mem": 0,
-                                   "ctxt_switches": 0, "shared": set()})
+        g = out.setdefault(u.key, {
+            "key": u.key, "kind": u.kind, "units": [], "cpu_usec": 0, "mem": 0,
+            "io_bytes": 0, "ctxt_switches": 0, "shared": set(),
+        })
         g["units"].append(u)
         g["shared"] |= u.shared
         g["cpu_usec"] += u.cpu_usec
         g["mem"] += u.mem_bytes
+        g["io_bytes"] += u.io_bytes
         g["ctxt_switches"] += u.ctxt_switches
     for g in out.values():
         g["frozen"] = all(u.frozen for u in g["units"])
+        g["efficient"] = all(u.efficient for u in g["units"])
     return out
 
 
 def set_app_frozen(key, frozen):
-    """Sleep/wake all cgroups belonging to an app and record state."""
+    """Sleep/wake all units belonging to an app via systemd FreezeUnit/ThawUnit and record state."""
     groups = apps_grouped()
     g = groups.get(key)
     if not g:
         return f"not running: {key}"
     with state_lock() as st:
         for u in g["units"]:
-            err = freeze_unit_path(u.path, frozen)
+            err = freeze_unit_path(u.path, frozen, unit_name=u.name)
             if err:
                 return err
             if frozen and u.path not in st["frozen"]:
@@ -254,15 +284,40 @@ def set_app_frozen(key, frozen):
     return None
 
 
+def set_unit_efficiency(name, on, path=None, pin_ecores=None):
+    if pin_ecores is None:
+        pin_ecores = bool(load_config().get("pin_efficient_to_ecores", True))
+    return _systemd.set_efficiency(name, bool(on), cgroup_path=path, pin_ecores=pin_ecores)
+
+
+def set_app_efficient(key, on):
+    """Put an app into Efficiency (CPUWeight=idle + optional E-core pinning) or back to normal weight."""
+    g = apps_grouped().get(key)
+    if not g:
+        return f"not running: {key}"
+    pin_ecores = bool(load_config().get("pin_efficient_to_ecores", True))
+    with state_lock() as st:
+        eff_list = st.setdefault("efficient", [])
+        for u in g["units"]:
+            err = set_unit_efficiency(u.name, on, path=u.path, pin_ecores=pin_ecores)
+            if err:
+                return err
+            if on and u.name not in eff_list:
+                eff_list.append(u.name)
+            if not on:
+                st["efficient"] = [n for n in st["efficient"] if n != u.name]
+        if not on and key not in st["thawed"]:
+            st["thawed"].append(key)
+        if on:
+            st["thawed"] = [k for k in st["thawed"] if k != key]
+        if st["active_profile"] != "normal":
+            st["modified"] = True
+    return None
+
+
 def set_unit_throttle(name, pct):
-    """Throttle a cgroup with CPUQuota (pct=None removes the limit)."""
-    quota = f"CPUQuota={int(pct)}%" if pct else "CPUQuota="
-    try:
-        r = subprocess.run(["systemctl", "--user", "set-property", "--runtime", name, quota],
-                           capture_output=True, text=True, timeout=10)
-        return None if r.returncode == 0 else (r.stderr.strip() or "systemctl failed")
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return str(e)
+    """Throttle a unit with CPUQuota (pct=None removes the limit)."""
+    return _systemd.set_throttle(name, pct)
 
 
 def set_app_throttled(key, on, pct=10):
@@ -294,22 +349,48 @@ def _pids_by_unit(pids):
     return out
 
 
-def _audio_pids():
-    """PIDs currently playing audio or holding an open mic (PipeWire/Pulse via pactl)."""
-    pids = set()
-    for kind in ("sink-inputs", "source-outputs"):
+def _audio_stream_pids():
+    """Return (playback_pids, capture_pids) via PipeWire/Pulse (pactl + pw-dump fallback)."""
+    playback, capture = set(), set()
+    for kind, dest in (("sink-inputs", playback), ("source-outputs", capture)):
         try:
-            r = subprocess.run(["pactl", "-f", "json", "list", kind], capture_output=True, text=True, timeout=5)
+            r = subprocess.run(["pactl", "-f", "json", "list", kind], capture_output=True, text=True, timeout=4)
             for item in json.loads(r.stdout or "[]"):
-                props = item.get("properties", {})
                 if item.get("corked") is True:
                     continue
-                pid = props.get("application.process.id")
+                pid = (item.get("properties") or {}).get("application.process.id")
                 if pid and str(pid).isdigit():
-                    pids.add(int(pid))
+                    dest.add(int(pid))
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
-    return pids
+
+    # Also check PipeWire nodes via pw-dump for direct PipeWire calls/streams without PulseAudio bridge
+    if shutil.which("pw-dump"):
+        try:
+            r = subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=4)
+            for obj in json.loads(r.stdout or "[]"):
+                if obj.get("type") != "PipeWire:Interface:Node":
+                    continue
+                info = obj.get("info") or {}
+                if info.get("state") != "running":
+                    continue
+                props = info.get("props") or {}
+                mc = str(props.get("media.class") or "")
+                pid = props.get("application.process.id")
+                if not pid or not str(pid).isdigit():
+                    continue
+                if mc.startswith("Stream/Output/Audio"):
+                    playback.add(int(pid))
+                elif mc.startswith("Stream/Input/Audio"):
+                    capture.add(int(pid))
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return playback, capture
+
+
+def _audio_pids():
+    playback, capture = _audio_stream_pids()
+    return playback | capture
 
 
 def _camera_pids(candidates):
@@ -325,17 +406,41 @@ def _camera_pids(candidates):
     return out
 
 
-def busy_reasons(units, fullscreen_keys=()):
-    """key -> reason NOT to freeze automatically (audio, camera, fullscreen, active dev work)."""
+def _printing_active():
+    if not shutil.which("lpstat"):
+        return False
+    try:
+        r = subprocess.run(["lpstat", "-o"], capture_output=True, text=True, timeout=2)
+        return r.returncode == 0 and bool(r.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def busy_reasons(units, fullscreen_keys=(), io_busy_keys=()):
+    """key -> reason NOT to freeze automatically (audio, call/mic, camera, fullscreen, downloads, printing, work)."""
     reasons = {k: "fullscreen" for k in fullscreen_keys}
+    for k in io_busy_keys:
+        reasons.setdefault(k, "active transfer")
     unit_key = {u.name: u.key for u in units}
-    for unit in _pids_by_unit(_audio_pids()):
+
+    playback, capture = _audio_stream_pids()
+    for unit in _pids_by_unit(capture):
+        if unit in unit_key:
+            reasons.setdefault(unit_key[unit], "in a call / recording")
+    for unit in _pids_by_unit(playback):
         if unit in unit_key:
             reasons.setdefault(unit_key[unit], "playing audio")
+
     all_pids = [p for u in units for p in u.pids]
     for unit in _pids_by_unit(_camera_pids(all_pids)):
         if unit in unit_key:
             reasons.setdefault(unit_key[unit], "using camera")
+
+    if _printing_active():
+        for u in units:
+            if u.key in PRINT_APPS:
+                reasons.setdefault(u.key, "printing")
+
     for u in units:
         if u.kind != "app" or u.key in reasons:
             continue
@@ -347,48 +452,22 @@ def busy_reasons(units, fullscreen_keys=()):
     return reasons
 
 
-# ---------------------------------------------------------------- docker
+# ---------------------------------------------------------------- containers (Docker + Podman)
 
 def docker_available():
-    return shutil.which("docker") is not None
-
-
-def _container_cg(cid):
-    for p in (f"/sys/fs/cgroup/system.slice/docker-{cid}.scope", f"/sys/fs/cgroup/docker/{cid}"):
-        if os.path.exists(p):
-            return p
-    return f"/sys/fs/cgroup/system.slice/docker-{cid}.scope"
+    return _containers.available()
 
 
 def list_containers():
-    try:
-        r = subprocess.run(["docker", "ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.State}}"],
-                           capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
-    out = []
-    for line in r.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 3:
-            cid, name, st = parts
-            cg = _container_cg(cid)
-            out.append({"id": cid, "name": name, "paused": st == "paused",
-                        "cpu_usec": _cg_cpu_usec(cg), "mem": int(_read(f"{cg}/memory.current", "0") or 0)})
-    return out
+    return _containers.list_containers()
 
 
 def docker_cmd(action, names):
-    if not names:
-        return None
-    try:
-        r = subprocess.run(["docker", action, *names], capture_output=True, text=True, timeout=60)
-        return None if r.returncode == 0 else r.stderr.strip()
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return str(e)
+    return _containers.cmd(action, names)
 
 
 def set_containers_paused(names, paused):
-    """Pause or unpause containers in one Docker call."""
+    """Pause or unpause containers in one batch call per runtime."""
     names = [n for n in names if n]
     if not names:
         return None
@@ -409,58 +488,30 @@ def set_container_paused(name, paused):
     return set_containers_paused([name], paused)
 
 
-def _container_prefix(name):
-    m = re.match(r"^(.+?)-[^-]+-\d+$", name)
-    if m:
-        return m.group(1)
-    if "_" in name:
-        return name.split("_", 1)[0]
-    if "-" in name:
-        return name.split("-", 1)[0]
-    return ""
-
-
 def docker_groups(containers):
-    """Group containers by Compose project/prefix (>=2 containers); standalone ones in `singles`."""
-    buckets, counts = {}, {}
-    for c in containers:
-        pref = _container_prefix(c["name"])
-        buckets.setdefault(pref, []).append(c)
-        if pref:
-            counts[pref] = counts.get(pref, 0) + 1
-    groups, singles = [], []
-    for pref, items in sorted(buckets.items()):
-        ordered = sorted(items, key=lambda c: c["name"])
-        if pref and counts.get(pref, 0) >= 2:
-            groups.append({"name": pref, "containers": ordered})
-        else:
-            singles.extend(ordered)
-    singles.sort(key=lambda c: c["name"])
-    return {"groups": groups, "singles": singles}
+    return group_containers(containers)
 
 
 def peripheral_batteries():
     """Connected peripheral batteries (mouse, keyboard, headphones) via UPower."""
     try:
-        from gi.repository import Gio, GLib
-        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-        devs = bus.call_sync("org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower",
-                             "EnumerateDevices", None, GLib.VariantType("(ao)"),
-                             Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+        devs = dbus_call(
+            "org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower",
+            "EnumerateDevices", None, "(ao)", system=True, timeout=2000,
+        )[0]
     except Exception:  # noqa: BLE001
         return []
-    icons = {5: "input-mouse-symbolic", 6: "input-keyboard-symbolic",
-             17: "audio-headphones-symbolic", 18: "audio-headphones-symbolic",
-             19: "audio-headphones-symbolic", 20: "audio-headphones-symbolic"}
+    icons = {
+        5: "input-mouse-symbolic", 6: "input-keyboard-symbolic",
+        17: "audio-headphones-symbolic", 18: "audio-headphones-symbolic",
+        19: "audio-headphones-symbolic", 20: "audio-headphones-symbolic",
+    }
     out = []
     for path in devs:
         if path.endswith("DisplayDevice"):
             continue
-        try:
-            props = bus.call_sync("org.freedesktop.UPower", path, "org.freedesktop.DBus.Properties",
-                                  "GetAll", GLib.Variant("(s)", ("org.freedesktop.UPower.Device",)),
-                                  GLib.VariantType("(a{sv})"), Gio.DBusCallFlags.NONE, 1500, None).unpack()[0]
-        except Exception:  # noqa: BLE001
+        props = dbus_get_all("org.freedesktop.UPower", path, "org.freedesktop.UPower.Device", system=True, timeout=1500)
+        if not props:
             continue
         pct = props.get("Percentage", 0)
         if not props.get("IsPresent") or props.get("PowerSupply") or not pct or pct <= 0:
@@ -484,21 +535,20 @@ def _power_supplies():
     return bats, acs
 
 
-def _dgpu_paths():
-    gpus = [d for d in sorted(Path("/sys/bus/pci/devices").glob("*"))
-            if (_read(d / "class", "") or "").startswith("0x03")]
-    out = []
-    for d in gpus:
-        cls = _read(d / "class", "") or ""
-        boot_vga = _read(d / "boot_vga")
-        if cls.startswith("0x0302") or (len(gpus) >= 2 and boot_vga != "1"):
-            out.append(d)
-    return out
-
-
 def _bat_num(bat, name):
     v = _read(bat / name)
     return int(v) if v and v.lstrip("-").isdigit() else None
+
+
+def _upower_display_percent():
+    """Read UPower DisplayDevice Percentage so Vatio matches GNOME Shell top bar."""
+    props = dbus_get_all(
+        "org.freedesktop.UPower", "/org/freedesktop/UPower/devices/DisplayDevice",
+        "org.freedesktop.UPower.Device", system=True, timeout=1500,
+    )
+    if props and props.get("IsPresent") and props.get("Percentage"):
+        return int(round(float(props["Percentage"])))
+    return None
 
 
 def battery_status():
@@ -512,6 +562,8 @@ def battery_status():
     watts_sum, has_watts = 0.0, False
     en_sum, full_sum, design_sum = 0.0, 0.0, 0.0
     caps, statuses, cycles_list = [], [], []
+    real_sysfs = all(str(b).startswith("/sys/class/power_supply") for b in bats)
+
     for bat in bats:
         cap = _bat_num(bat, "capacity")
         bstat = _read(bat / "status", "Unknown")
@@ -549,11 +601,16 @@ def battery_status():
     st["energy_wh"] = en_sum if en_sum > 0 else None
     st["full_wh"] = full_sum if full_sum > 0 else None
     st["design_wh"] = design_sum if design_sum > 0 else None
-    if st["energy_wh"] is not None and st["full_wh"]:
+
+    upower_pct = _upower_display_percent() if real_sysfs else None
+    if upower_pct is not None:
+        st["percent"] = min(100, max(0, upower_pct))
+    elif st["energy_wh"] is not None and st["full_wh"]:
         st["percent"] = int(round(min(100.0, st["energy_wh"] * 100.0 / st["full_wh"])))
     elif caps:
         tot_w = sum(w for _, w in caps)
         st["percent"] = int(round(sum(c * w for c, w in caps) / tot_w))
+
     st["watts"] = watts_sum if has_watts else None
     st["cycles"] = max(cycles_list) if cycles_list else None
     if "Charging" in statuses:
@@ -573,41 +630,8 @@ def battery_status():
 
 
 def dgpu_status():
-    """{'present', 'awake', 'vendor', 'users': [exe names]} without waking the GPU."""
-    paths = _dgpu_paths()
-    if not paths:
-        return {"present": False, "awake": False, "vendor": "Discrete", "users": []}
-    vendors = [VENDOR_NAMES.get(_read(p / "vendor"), "Discrete") for p in paths]
-    vendor = vendors[0] if len(set(vendors)) == 1 else "Discrete"
-    awake = any(_read(p / "power/runtime_status") == "active" for p in paths)
-    return {"present": True, "awake": awake, "vendor": vendor, "users": dgpu_users(paths) if awake else []}
-
-
-def dgpu_users(paths=None):
-    paths = paths if paths is not None else _dgpu_paths()
-    dri_nodes = set()
-    has_nvidia = False
-    for p in paths:
-        if _read(p / "vendor") == "0x10de":
-            has_nvidia = True
-        drm_dir = p / "drm"
-        if drm_dir.is_dir():
-            for child in drm_dir.iterdir():
-                if child.name.startswith(("card", "renderD")):
-                    dri_nodes.add(f"/dev/dri/{child.name}")
-    users = set()
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            for fd in os.listdir(f"/proc/{pid}/fd"):
-                tgt = os.readlink(f"/proc/{pid}/fd/{fd}")
-                if tgt in dri_nodes or (has_nvidia and re.fullmatch(r"/dev/nvidia\d+", tgt)):
-                    users.add(_exe(int(pid)))
-                    break
-        except OSError:
-            continue
-    return sorted(users)
+    """{'present', 'awake', 'vendor', 'users': [exe names], 'supergfx'} without waking the GPU."""
+    return _dgpu.status()
 
 
 def mem_status():
@@ -622,7 +646,7 @@ def mem_status():
 # ---------------------------------------------------------------- profiles
 
 def profile_tweaks(profile):
-    """Target tweak values for a profile (level + explicit overrides)."""
+    """Target tweak values for a profile (level + explicit overrides), filtered by availability."""
     lvl = normalize_level(profile.get("level", "none"))
     target = dict(LEVELS.get(lvl, {}))
     for k, v in (profile.get("tweaks") or {}).items():
@@ -633,16 +657,15 @@ def profile_tweaks(profile):
     return {k: v for k, v in target.items() if tweaks.available(k)}
 
 
-def _unit_targets(profile, cfg, units):
-    """Return (to_sleep, to_throttle, shared) Unit lists.
-    A cgroup shared with an app that must stay awake is skipped to avoid side effects.
-    """
+def unit_targets(profile, cfg, units):
+    """Return (to_sleep, to_efficiency, to_throttle, shared) Unit lists."""
     protected = set(cfg.get("protected_apps", []))
     keep = set(profile.get("keep_apps", [])) | protected
     freeze_others = bool(profile.get("freeze_others"))
     freeze_apps = set() if freeze_others else set(profile.get("freeze_apps", []))
-    sleep, throttle, shared = [], [], []
-    others = throttle if profile.get("others_mode") == "throttle" else sleep
+    sleep, efficiency, throttle, shared = [], [], [], []
+    mode = profile.get("others_mode", "sleep")
+    others = efficiency if mode == "efficiency" else (throttle if mode == "throttle" else sleep)
     for u in units:
         if u.kind == "service":
             target = sleep if u.key in profile.get("freeze_services", []) and u.key not in protected else None
@@ -658,44 +681,73 @@ def _unit_targets(profile, cfg, units):
             shared.append(u)
         else:
             target.append(u)
-    return sleep, throttle, shared
+    return sleep, efficiency, throttle, shared
+
+
+def _unit_targets(profile, cfg, units):
+    """Compatibility 3-tuple helper (sleep, throttle_or_eff, shared) used by unit tests."""
+    sleep, efficiency, throttle, shared = unit_targets(profile, cfg, units)
+    return sleep, efficiency + throttle, shared
 
 
 def preview(profile, cfg, units, containers):
     """What this profile would affect right now (shown in menu and profile editor)."""
     if profile.get("builtin"):
-        return {"sleep": [], "throttle": [], "keep": [], "containers": 0, "tweaks": [], "normal": True}
-    sleep, throttle, shared = _unit_targets(profile, cfg, units)
+        return {"sleep": [], "efficiency": [], "throttle": [], "keep": [], "containers": 0, "tweaks": [], "normal": True}
+    sleep, efficiency, throttle, shared = unit_targets(profile, cfg, units)
     sk = sorted({u.key for u in sleep})
-    tk = sorted({u.key for u in throttle} - set(sk))
-    keep = sorted({u.key for u in units if u.kind == "app"} - set(sk) - set(tk))
+    ek = sorted({u.key for u in efficiency} - set(sk))
+    tk = sorted({u.key for u in throttle} - set(sk) - set(ek))
+    keep = sorted({u.key for u in units if u.kind == "app"} - set(sk) - set(ek) - set(tk))
     tw = [{"key": k, "icon": tweaks.TWEAKS[k].get("icon", ""), "text": tweaks.short(k, v)}
           for k, v in profile_tweaks(profile).items() if k in tweaks.TWEAKS]
-    return {"sleep": sk, "throttle": tk, "keep": keep,
-            "shared": sorted(f"{u.key}+{'+'.join(sorted(u.shared))}" for u in shared),
-            "containers": len(_container_targets(profile, containers)), "tweaks": tw, "normal": False}
+    if profile.get("bluetooth_if_unused") and "bluetooth" not in {t["key"] for t in tw} and tweaks.available("bluetooth"):
+        tw.append({"key": "bluetooth", "icon": "bluetooth-active-symbolic", "text": "Bluetooth off if unused"})
+    return {
+        "sleep": sk,
+        "efficiency": ek,
+        "throttle": tk,
+        "keep": keep,
+        "shared": sorted(f"{u.key}+{'+'.join(sorted(u.shared))}" for u in shared),
+        "containers": len(_container_targets(profile, containers)),
+        "tweaks": tw,
+        "normal": False,
+    }
 
 
-def profile_from_current(name, groups, containers, active_tweaks, throttled=()):
+def profile_from_current(name, groups, containers, active_tweaks, throttled=(), efficient=()):
     """Create a profile capturing the current live state."""
     apps = [g for g in groups.values() if g["kind"] == "app"]
     throttled_set = set(throttled or ())
+    efficient_set = set(efficient or ())
     asleep_apps = [g["key"] for g in apps if g["frozen"]]
-    throttled_apps = [g["key"] for g in apps if not g["frozen"]
+    eff_apps = [g["key"] for g in apps if not g["frozen"]
+                and (g.get("efficient") or any(u.name in efficient_set for u in g["units"]))]
+    throttled_apps = [g["key"] for g in apps if not g["frozen"] and g["key"] not in eff_apps
                       and any(u.name in throttled_set for u in g["units"])]
-    use_throttle = (not asleep_apps) and bool(throttled_apps)
+    if asleep_apps:
+        others_mode, active = "sleep", set(asleep_apps)
+    elif eff_apps:
+        others_mode, active = "efficiency", set(eff_apps)
+    elif throttled_apps:
+        others_mode, active = "throttle", set(throttled_apps)
+    else:
+        others_mode, active = "sleep", set()
+
     pid = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "profile"
     paused = [c["name"] for c in containers if c["paused"]]
-    active = set(throttled_apps if use_throttle else asleep_apps)
     return {
         "id": pid, "name": name, "icon": "", "level": "none",
-        "freeze_others": bool(active), "others_mode": "throttle" if use_throttle else "sleep",
+        "freeze_others": bool(active), "others_mode": others_mode,
         "keep_apps": [g["key"] for g in apps if g["key"] not in active],
         "freeze_apps": [],
         "freeze_services": [g["key"] for g in groups.values() if g["kind"] == "service" and g["frozen"]],
         "containers": "pause_except" if paused else "keep",
         "keep_containers": [c["name"] for c in containers if not c["paused"]],
         "tweaks": dict(active_tweaks),
+        "auto_freeze_idle_min": 0,
+        "bluetooth_if_unused": False,
+        "task_template": "",
     }
 
 
@@ -709,7 +761,7 @@ def _container_targets(profile, containers):
     return []
 
 
-def apply_profile(ref, record=True, context_apps=None, fullscreen_keys=(), notes=None):
+def apply_profile(ref, record=True, context_apps=None, fullscreen_keys=(), io_busy_keys=(), notes=None):
     """Apply a profile after undoing anything the new one doesn't want. Returns list of errors."""
     notes = notes if notes is not None else []
     cfg = load_config()
@@ -725,32 +777,57 @@ def apply_profile(ref, record=True, context_apps=None, fullscreen_keys=(), notes
     errors = []
     units = scan_units()
     containers = list_containers() if profile.get("containers", "keep") != "keep" else []
-    sleep, throttle, shared = _unit_targets(profile, cfg, units)
+    sleep, efficiency, throttle, shared = unit_targets(profile, cfg, units)
     for u in shared:
         notes.append(f"{app_label(u.key)} stayed awake (shares cgroup with {', '.join(app_label(k) for k in sorted(u.shared))})")
-    busy = busy_reasons(units, fullscreen_keys)
-    for key in sorted({u.key for u in sleep + throttle if u.key in busy and u.kind == "app"}):
+    busy = busy_reasons(units, fullscreen_keys, io_busy_keys)
+    for key in sorted({u.key for u in sleep + efficiency + throttle if u.key in busy and u.kind == "app"}):
         notes.append(f"{app_label(key)} stayed awake ({busy[key]})")
     sleep = [u for u in sleep if u.key not in busy or u.kind != "app"]
+    efficiency = [u for u in efficiency if u.key not in busy]
     throttle = [u for u in throttle if u.key not in busy]
-    want_frozen = {u.path for u in sleep}
+
+    want_frozen = {u.path: u.name for u in sleep}
+    want_efficient = {u.name: u.path for u in efficiency}
     want_throttled = {u.name for u in throttle}
     want_paused = set(_container_targets(profile, containers))
     target_tweaks = profile_tweaks(profile)
+    if profile.get("bluetooth_if_unused") and "bluetooth" not in target_tweaks and tweaks.available("bluetooth"):
+        connected = bluetooth_connected_devices()
+        if not connected:
+            target_tweaks["bluetooth"] = False
+        else:
+            notes.append(f"Bluetooth stayed on (connected: {', '.join(connected[:2])})")
+
     pct = cfg.get("throttle_pct", 10)
+    pin_ecores = bool(cfg.get("pin_efficient_to_ecores", True))
 
     with state_lock() as st:
-        # 1) apps: sleep & throttle
+        eff_state = st.setdefault("efficient", [])
+        # 1) apps: sleep, efficiency, throttle
         for path in list(st["frozen"]):
             if path not in want_frozen:
                 freeze_unit_path(path, False)
                 st["frozen"].remove(path)
-        for path in want_frozen:
-            err = freeze_unit_path(path, True)
+        for path, uname in want_frozen.items():
+            err = freeze_unit_path(path, True, unit_name=uname)
             if err:
-                errors.append(f"sleep {Path(path).name}: {err}")
+                errors.append(f"sleep {uname}: {err}")
             elif path not in st["frozen"]:
                 st["frozen"].append(path)
+
+        for name in list(eff_state):
+            if name not in want_efficient:
+                set_unit_efficiency(name, False, pin_ecores=pin_ecores)
+                eff_state.remove(name)
+        for name, cpath in want_efficient.items():
+            if name not in eff_state:
+                err = set_unit_efficiency(name, True, path=cpath, pin_ecores=pin_ecores)
+                if err:
+                    errors.append(f"efficiency {name}: {err}")
+                else:
+                    eff_state.append(name)
+
         for name in list(st["throttled"]):
             if name not in want_throttled:
                 set_unit_throttle(name, None)
@@ -762,6 +839,7 @@ def apply_profile(ref, record=True, context_apps=None, fullscreen_keys=(), notes
             else:
                 st["throttled"].append(name)
         st["thawed"] = []
+
         # 2) containers
         unpause = [n for n in st["paused"] if n not in want_paused]
         if unpause:
@@ -773,6 +851,7 @@ def apply_profile(ref, record=True, context_apps=None, fullscreen_keys=(), notes
             errors.append(f"docker: {err}")
         else:
             st["paused"] += [n for n in pause if n not in st["paused"]]
+
         # 3) tweaks: restore old ones no longer requested, snapshot new ones
         back = {k: v for k, v in st["snapshot"].items() if k not in target_tweaks}
         for k, v in target_tweaks.items():
@@ -780,7 +859,7 @@ def apply_profile(ref, record=True, context_apps=None, fullscreen_keys=(), notes
                 cur = tweaks.get(k)
                 if cur is not None:
                     st["snapshot"][k] = cur
-        errs = tweaks.set_many({**back, **target_tweaks})
+        errs = tweaks.set_many({**back, **target_tweaks}, allow_advanced=True)
         for k in back:
             if k not in errs:
                 st["snapshot"].pop(k, None)
@@ -797,23 +876,34 @@ def restore_all():
     """Restore apps, containers, and system settings back to pre-profile state."""
     errors = []
     with state_lock() as st:
-        for path in st["frozen"]:
+        for path in st.get("frozen", []):
             freeze_unit_path(path, False)
-        for u in scan_units():                 # also wake anything frozen manually
+        for u in scan_units():                 # also wake anything frozen/efficient manually
             if u.frozen:
-                freeze_unit_path(u.path, False)
-        for name in st["throttled"]:
+                freeze_unit_path(u.path, False, unit_name=u.name)
+            if u.efficient:
+                set_unit_efficiency(u.name, False, path=u.path)
+        for name in st.get("efficient", []):
+            set_unit_efficiency(name, False)
+        for name in st.get("throttled", []):
             set_unit_throttle(name, None)
-        if st["paused"]:
+        if st.get("paused"):
             err = docker_cmd("unpause", st["paused"])
             if err:
                 errors.append(f"docker: {err}")
-        errs = tweaks.set_many(st["snapshot"])
+        snap = dict(st.get("snapshot", {}))
+        goal = st.get("goal") or {}
+        for k, v in (goal.get("snapshot") or {}).items():
+            snap.setdefault(k, v)
+        errs = tweaks.set_many(snap, allow_advanced=True)
         errors += [f"{k}: {e}" for k, e in errs.items()]
         top_up = st.get("top_up", False)
-        st.update({**EMPTY_STATE, "top_up": top_up,
-                   "snapshot": {k: v for k, v in st["snapshot"].items() if k in errs},
-                   "boot_id": boot_id()})
+        st.update({
+            **EMPTY_STATE,
+            "top_up": top_up,
+            "snapshot": {k: v for k, v in snap.items() if k in errs},
+            "boot_id": boot_id(),
+        })
     return errors
 
 
@@ -822,9 +912,12 @@ def recover_after_boot():
     with state_lock() as st:
         if not st["boot_id"] or st["boot_id"] == boot_id():
             return
-        user_back = {k: v for k, v in st["snapshot"].items()
+        snap = dict(st.get("snapshot", {}))
+        for k, v in ((st.get("goal") or {}).get("snapshot") or {}).items():
+            snap.setdefault(k, v)
+        user_back = {k: v for k, v in snap.items()
                      if tweaks.TWEAKS.get(k, {}).get("backend") == "user"}
-        tweaks.set_many(user_back)
+        tweaks.set_many(user_back, allow_advanced=True)
         if st["paused"]:
             docker_cmd("unpause", st["paused"])
         st.update({**EMPTY_STATE, "boot_id": boot_id()})
@@ -832,6 +925,8 @@ def recover_after_boot():
 
 def _record(profile_id, context_apps):
     st = battery_status()
-    append_jsonl(HISTORY_FILE, {"ts": time.time(), "profile": profile_id,
-                                "apps": sorted(context_apps or []), "on_battery": st["on_battery"],
-                                "hour": time.localtime().tm_hour})
+    append_jsonl(HISTORY_FILE, {
+        "ts": time.time(), "profile": profile_id,
+        "apps": sorted(context_apps or []), "on_battery": st["on_battery"],
+        "hour": time.localtime().tm_hour,
+    })

@@ -37,9 +37,14 @@ writes to you in another language.
 - `vatio profile <name|id>`                apply a profile (`normal` = restore everything)
 - `vatio restore`                          undo all active savings
 - `vatio freeze|thaw <app>`                sleep / wake an app (0% CPU, preserves state)
+- `vatio efficiency|unefficiency <app>`    idle-schedule an app (`CPUWeight=idle`) / restore
 - `vatio throttle|unthrottle <app>`        cap / uncap an app's CPU quota (keeps responding)
-- `vatio docker pause|unpause <name|--all>` pause or resume Docker containers
+- `vatio docker pause|unpause <name|--all>` pause or resume Docker/Podman containers
 - `vatio tweak <key> <value>`              change a system tweak (keys in `context.json -> settings`)
+- `vatio test-tweak <key> [value]`         run a reversible A/B wattage test on battery
+- `vatio goal <HH:MM|MINUTES|off>`         reach-a-time battery budget mode
+- `vatio doctor`                           check detected power daemons, providers, and conflicts
+- `vatio audit`                            read-only kernel power audit
 - `vatio top-up [on|off]`                  charge to 100% once (reverts to limit when unplugged)
 - `vatio keep-awake [MINUTES|off] [--screen-on]` prevent sleep/suspend (optionally blanking display)
 - `vatio pause-rules [MINUTES|off]`        temporarily pause automatic rules
@@ -114,24 +119,31 @@ def crash_details(path):
 
 def build_context(mon=None, extra=None):
     """Complete system snapshot. With `mon` (running daemon Monitor), includes live watts & CPU."""
+    from vatio import advice, audit
     from vatio.monitor import profile_power_stats
+    from vatio.providers import ConflictDetector
+    from vatio.suspend import suspend_summary
     cfg = load_config()
     st = read_state()
     bat = core.battery_status()
     units = mon.units if mon and mon.units else core.scan_units()
     groups = core.apps_grouped(units)
     cpu = mon.cpu_pct if mon else {}
+    est_watts = mon.est_watts if mon else {}
     impact = mon.impact_tier if mon else {}
     wake = mon.wakeups_s if mon else {}
     containers = mon.containers if mon and mon.containers else core.list_containers()
     names = {p["id"]: p["name"] for p in cfg["profiles"]}
     throttled = set(st.get("throttled", []))
+    efficient = set(st.get("efficient", []))
     power = list(mon.power) if mon else []
     recent = sorted(w for t, w, _p in power if time.time() - t < 300)
 
     def state_of(g):
         if g["frozen"]:
             return "asleep"
+        if g.get("efficient") or any(u.name in efficient for u in g["units"]):
+            return "efficiency"
         if any(u.name in throttled for u in g["units"]):
             return "throttled"
         return "awake"
@@ -160,8 +172,14 @@ def build_context(mon=None, extra=None):
         "dgpu": core.dgpu_status(),
         "peripherals": core.peripheral_batteries(),
         "active_profile": names.get(st["active_profile"], st["active_profile"]),
+        "goal": st.get("goal"),
+        "suspend_drain": suspend_summary(),
+        "active_power_tools": ConflictDetector().detect_tools(),
+        "advice": advice.analyze_apps(mon, cfg, bat["on_battery"]) if mon else [],
+        "kernel_audit": audit.run_audit(),
         "apps": [{"key": k, "name": app_label(k), "kind": g["kind"], "state": state_of(g),
-                  "cpu_pct": round(cpu.get(k, 0), 1), "wakeups_s": round(wake.get(k, 0)),
+                  "cpu_pct": round(cpu.get(k, 0), 1), "est_watts": round(est_watts.get(k, 0.0), 2),
+                  "wakeups_s": round(wake.get(k, 0)),
                   "impact": impact.get(k, "low"), "ram_mb": g["mem"] // 2**20,
                   **({"shared_cgroup_with": sorted(g["shared"])} if g.get("shared") else {})}
                  for k, g in sorted(groups.items())],

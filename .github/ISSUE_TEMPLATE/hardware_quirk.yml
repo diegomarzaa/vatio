@@ -1,0 +1,42 @@
+name: Hardware Quirk / Compatibility Report
+description: Report laptop-specific power quirks (charge limits, ASPM, dGPU wakeups, s2idle drain)
+labels: ["hardware"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: Laptop model & CPU/GPU
+      placeholder: "e.g. ASUS Vivobook M3500QC · Ryzen 7 5800H · RTX 3050"
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: Distro, kernel & GNOME version
+      placeholder: "e.g. Ubuntu 24.04 · Linux 6.8 · GNOME 46"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      options:
+        - Battery charge threshold
+        - PCIe ASPM / PCI runtime PM / USB autosuspend
+        - Discrete GPU wakeup / runtime D3
+        - Suspend (s2idle) drain
+        - CPU frequency / boost / EPP
+        - Display refresh rate / backlight / OLED
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & measurements
+      description: What happened, what wattage or behaviour you measured, and any known workaround.
+    validations:
+      required: true

@@ -6,10 +6,25 @@
 .vatio-impact-high { color: #e5a50a; font-weight: bold; opacity: 1; }
 .vatio-panel-label { margin-left: 4px; }
 .vatio-panel-qs-label { margin-left: 4px; font-variant-numeric: tabular-nums; }
-.vatio-app-label { max-width: 155px; }
+.vatio-app-label { max-width: 140px; }
 .vatio-docker-label { max-width: 190px; }
 .vatio-scroll { max-height: 220px; }
+.vatio-menu-scroll { max-height: 400px; }
 .vatio-sub-indent { margin-left: 14px; }
+
+.vatio-footer-item { padding: 4px 8px; }
+.vatio-footer { spacing: 8px; }
+.vatio-footer-btn-box { spacing: 6px; }
+.vatio-footer-btn {
+    padding: 6px 10px;
+    border-radius: 10px;
+    background-color: rgba(127, 127, 127, 0.14);
+    font-weight: 600;
+    font-size: 0.92em;
+}
+.vatio-footer-btn:hover, .vatio-footer-btn:focus {
+    background-color: rgba(127, 127, 127, 0.26);
+}
 
 .vatio-edit {
     padding: 3px 6px;
@@ -42,6 +57,7 @@
     background-color: rgba(127, 127, 127, 0.16);
 }
 .vatio-chip-icon { margin-right: 4px; }
+.vatio-chip-efficiency { background-color: rgba(46, 194, 126, 0.28); }
 .vatio-chip-sleep { background-color: rgba(53, 132, 228, 0.26); }
 .vatio-chip-throttle { background-color: rgba(229, 165, 10, 0.26); }
 .vatio-chip-warn { background-color: rgba(224, 27, 36, 0.24); }
@@ -51,7 +67,7 @@
 
 .vatio-seg { spacing: 2px; margin-left: 6px; }
 .vatio-seg-btn {
-    padding: 3px 7px;
+    padding: 3px 6px;
     border-radius: 99px;
     border: 1px solid transparent;
     opacity: 0.6;
@@ -62,5 +78,6 @@
 }
 .vatio-seg-on { opacity: 1; }
 .vatio-seg-awake { background-color: rgba(127, 127, 127, 0.28); }
+.vatio-seg-efficiency { background-color: rgba(46, 194, 126, 0.35); border-color: rgba(46, 194, 126, 0.55); }
 .vatio-seg-throttle { background-color: rgba(229, 165, 10, 0.35); border-color: rgba(229, 165, 10, 0.55); }
 .vatio-seg-sleep { background-color: rgba(53, 132, 228, 0.42); border-color: rgba(53, 132, 228, 0.65); }

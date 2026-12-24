@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
 
 jobs:
   test-and-package:
@@ -22,7 +22,7 @@ jobs:
 
       - name: Syntax check & unit tests
         run: |
-          /usr/bin/python3 -m py_compile vatio/*.py vatio/ui/*.py tests/*.py system/vatio-helper
+          /usr/bin/python3 -m py_compile vatio/*.py vatio/providers/*.py vatio/ui/*.py tests/*.py system/vatio-helper
           /usr/bin/python3 -m unittest discover -s tests -v
           node --input-type=module --check < extension/vatio@vatio.github.io/extension.js
 

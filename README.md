@@ -5,9 +5,11 @@
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![GNOME](https://img.shields.io/badge/GNOME-46%E2%80%9348-4A86CF)](https://www.gnome.org/)
 
-**Reversible battery-saving profiles for GNOME & Linux laptops.**
+**Reversible, context-aware battery-saving profiles for GNOME & Linux laptops.**
 
-Vatio helps you stretch battery life on demand without permanent system edits or heavy background daemons. Everything it applies lives in runtime state (`cgroups v2`, systemd user properties, `sysfs`, D-Bus/GSettings) and restores cleanly when switching back to **Normal** or rebooting.
+Vatio lets you stretch battery life based on what you are actually doing—freezing or CPU-throttling idle apps without closing them, pausing Docker Compose stacks, and coordinating power settings—without permanent system edits. Everything lives in runtime state (`cgroups v2`, systemd user properties, D-Bus/GSettings, volatile `sysfs`) and restores cleanly when switching back to **Normal** or rebooting.
+
+> **Philosophy:** Linux already has great low-level power tools (`power-profiles-daemon`, `tuned-ppd`, `tlp`, `UPower`, `asusd`). Vatio's goal is not to reinvent them, but to orchestrate them around your workflow while focusing on the pieces Linux desktops still lack: **per-app sleep/throttling**, **container stack control**, and **real wattage measurement**. See [ROADMAP.md](ROADMAP.md) for the detailed plan.
 
 <p align="center">
   <picture>
@@ -56,6 +58,19 @@ Vatio helps you stretch battery life on demand without permanent system edits or
 - **GTK 4 / Libadwaita Desktop App** (`vatio settings`): Live 1-hour power curve, 30-day per-profile wattage comparison, battery health & cycles, peripheral Bluetooth battery levels, searchable **Apps & Docker** manager, rule-based **Automation**, and customizable profiles with **Level** inheritance + override controls.
 - **Hardware power tweaks via tiny Polkit helper**: CPU Turbo (AMD & Intel), EPP, CPU max frequency ceiling, battery charge threshold (`50–100%`, including ThinkPad start/end sync), Wi-Fi power saving, PCIe ASPM, PCI runtime PM, USB autosuspend (excluding HID devices), NMI watchdog, and disk writeback batching.
 - **Built-in cheap heuristics & optional AI terminal assistant**: Warns on discrete GPU wakeups (NVIDIA/AMD/Intel), abnormal power spikes, low RAM, or app crashes—without touching an LLM until you press **Assistant** (`vatio ask`), which launches Codex CLI, Claude Code, or your custom CLI directly in `~/.local/state/vatio` with `context.json`.
+
+---
+
+## Roadmap
+
+Vatio is actively evolving toward a clean **orchestrator** model—delegating system-level knobs to their native owners while pushing further on context-aware app saving and real measurement:
+
+1. **Delegate & coexist cleanly**: talk to `power-profiles-daemon` / `tuned-ppd` / `tlp-pd`, `UPower` / `asusd`, and systemd's `FreezeUnit` D-Bus API; detect overlapping tools like TLP instead of competing with them.
+2. **Smarter app control**: add an *Efficiency* tier (`CPUWeight=idle`), focus-aware auto-freezing with strong safety guards, and per-app hints (e.g. VA-API hardware video decoding).
+3. **Measure everything**: per-app watt estimates, automatic A/B tweak tests on your hardware, and suspend (`s2idle`) drain tracking.
+4. **Goal-driven saving**: *"reach a target time"* mode, task-based profiles (*Notes in class*, *Reading*, *Coding*, *Call*), and automatic display refresh-rate / OLED dark-mode adjustments.
+
+Read the full phase-by-phase breakdown in **[ROADMAP.md](ROADMAP.md)**.
 
 ---
 

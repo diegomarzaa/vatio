@@ -39,33 +39,24 @@ def find_helper():
 HELPER = find_helper() or "/usr/local/libexec/vatio-helper"
 
 # Presets: what each level changes on the system. None / omitted = leave unchanged.
+# CPU profiles delegate to PowerProfiles (PPD / tuned-ppd / tlp-pd); kernel knobs stay out of levels.
 LEVELS = {
     "none": {},
     "light": {
         "power_profile": "balanced",
-        "boost": False,
     },
     "balanced": {
         "power_profile": "power-saver",
-        "boost": False,
-        "wifi_powersave": True,
-        "audio_powersave": True,
         "animations": False,
     },
     "max": {
         "power_profile": "power-saver",
-        "boost": False,
-        "epp": "power",
-        "wifi_powersave": True,
-        "audio_powersave": True,
-        "nmi_watchdog": False,
-        "dirty_writeback": 1500,
-        "pcie_aspm": "powersave",
-        "pci_runtime_pm": True,
         "kbd_backlight": 0,
         "animations": False,
         "brightness": 25,
         "idle_delay": 60,
+        "refresh_rate": "lowest",
+        "dark_style": True,
     },
 }
 LEVEL_LABELS = {
@@ -93,24 +84,149 @@ DEFAULT_PROFILE = {
     "name": "",
     "icon": "",
     "level": "balanced",
-    "freeze_others": False,      # sleep all apps except keep_apps
-    "others_mode": "sleep",      # sleep (0% CPU) | throttle (CPUQuota cap)
+    "freeze_others": False,      # sleep/efficiency/throttle all apps except keep_apps
+    "others_mode": "sleep",      # sleep (0% CPU) | efficiency (CPUWeight=idle) | throttle (CPUQuota cap)
     "keep_apps": [],
     "freeze_apps": [],           # if freeze_others is False: sleep these apps
     "freeze_services": [],       # user services to sleep
     "containers": "keep",        # keep | pause_all | pause_except
     "keep_containers": [],
     "tweaks": {},                # overrides over level: key -> value (None = ignore level)
+    "auto_freeze_idle_min": 0,   # per-profile override for unfocused app auto-hold (0 = use global)
+    "bluetooth_if_unused": False,  # turn Bluetooth off when no device is connected
+    "task_template": "",         # optional task template id (notes|reading|coding|video|call|bag)
+}
+
+TASK_TEMPLATES = {
+    "notes": {
+        "name": "Notes in class",
+        "icon": "accessories-text-editor-symbolic",
+        "desc": "Everything asleep except notes/browser, 40% brightness, dark OLED if supported, Bluetooth off if idle.",
+        "profile": {
+            **DEFAULT_PROFILE,
+            "name": "Notes in class",
+            "icon": "accessories-text-editor-symbolic",
+            "level": "balanced",
+            "freeze_others": True,
+            "others_mode": "sleep",
+            "keep_apps": [
+                "obsidian", "libreoffice", "soffice.bin", "xournalpp", "okular", "evince",
+                "papers", "chrome", "firefox", "chromium", "brave", "gnome-terminal-server", "ptyxis",
+            ],
+            "containers": "pause_all",
+            "tweaks": {"brightness": 40, "dark_style": True, "refresh_rate": "lowest"},
+            "auto_freeze_idle_min": 5,
+            "bluetooth_if_unused": True,
+            "task_template": "notes",
+        },
+    },
+    "reading": {
+        "name": "Reading a PDF",
+        "icon": "accessories-dictionary-symbolic",
+        "desc": "Maximum background sleep, lowest refresh rate, Efficiency for active tools, low brightness.",
+        "profile": {
+            **DEFAULT_PROFILE,
+            "name": "Reading a PDF",
+            "icon": "accessories-dictionary-symbolic",
+            "level": "max",
+            "freeze_others": True,
+            "others_mode": "efficiency",
+            "keep_apps": ["evince", "papers", "okular", "zathura", "foliate", "calibre", "chrome", "firefox"],
+            "containers": "pause_all",
+            "tweaks": {"brightness": 35, "refresh_rate": "lowest", "idle_delay": 120},
+            "auto_freeze_idle_min": 3,
+            "bluetooth_if_unused": True,
+            "task_template": "reading",
+        },
+    },
+    "coding": {
+        "name": "Coding",
+        "icon": "utilities-terminal-symbolic",
+        "desc": "Builds & SSH stay protected; unfocused background apps go to Efficiency.",
+        "profile": {
+            **DEFAULT_PROFILE,
+            "name": "Coding",
+            "icon": "utilities-terminal-symbolic",
+            "level": "light",
+            "freeze_others": True,
+            "others_mode": "efficiency",
+            "keep_apps": [
+                "code", "codium", "cursor", "zed", "gnome-terminal-server", "ptyxis", "kgx",
+                "ghostty", "kitty", "alacritty", "firefox", "chrome", "chatgpt", "codex", "claude",
+            ],
+            "containers": "keep",
+            "tweaks": {"power_profile": "balanced", "animations": False},
+            "auto_freeze_idle_min": 15,
+            "task_template": "coding",
+        },
+    },
+    "video": {
+        "name": "Video",
+        "icon": "video-display-symbolic",
+        "desc": "Power Saver mode, media playback protected, background apps throttled.",
+        "profile": {
+            **DEFAULT_PROFILE,
+            "name": "Video",
+            "icon": "video-display-symbolic",
+            "level": "balanced",
+            "freeze_others": True,
+            "others_mode": "efficiency",
+            "keep_apps": ["mpv", "vlc", "totem", "celluloid", "firefox", "chrome", "chromium"],
+            "containers": "pause_all",
+            "tweaks": {"power_profile": "power-saver", "animations": False, "idle_delay": 0},
+            "task_template": "video",
+        },
+    },
+    "call": {
+        "name": "Call",
+        "icon": "camera-web-symbolic",
+        "desc": "Camera/mic apps stay awake; everything else runs in Efficiency and Docker pauses.",
+        "profile": {
+            **DEFAULT_PROFILE,
+            "name": "Call",
+            "icon": "camera-web-symbolic",
+            "level": "balanced",
+            "freeze_others": True,
+            "others_mode": "efficiency",
+            "keep_apps": ["zoom", "teams", "slack", "discord", "chrome", "firefox", "obsidian"],
+            "containers": "pause_all",
+            "tweaks": {"power_profile": "power-saver", "animations": False, "idle_delay": 0},
+            "task_template": "call",
+        },
+    },
+    "bag": {
+        "name": "In the bag",
+        "icon": "weather-clear-night-symbolic",
+        "desc": "Aggressive sleep before closing the lid, Bluetooth off if unused, containers paused.",
+        "profile": {
+            **DEFAULT_PROFILE,
+            "name": "In the bag",
+            "icon": "weather-clear-night-symbolic",
+            "level": "max",
+            "freeze_others": True,
+            "others_mode": "sleep",
+            "keep_apps": [],
+            "containers": "pause_all",
+            "tweaks": {"brightness": 10, "kbd_backlight": 0, "idle_delay": 30},
+            "auto_freeze_idle_min": 1,
+            "bluetooth_if_unused": True,
+            "task_template": "bag",
+        },
+    },
 }
 
 DEFAULT_CONFIG = {
-    "version": 2,
+    "version": 3,
     "panel_label": "none",        # none | watts | time | percent | watts_time
     "panel_scroll": "none",       # none | profile
     "ui_location": "quick",       # quick (GNOME Quick Settings) | panel (dedicated top bar icon)
     "throttle_pct": 10,           # CPU quota when throttling an app
     "show_advanced": False,
+    "advanced_kernel_tweaks": False,  # explicit opt-in required for low-risk kernel tweaks
+    "oled_display": None,         # None (auto) | True | False
+    "pin_efficient_to_ecores": True,  # pin Efficiency apps to E-cores on Intel hybrid CPUs
     "protected_apps": [],         # never frozen or throttled automatically
+    "app_idle_timeouts": {},      # per-app unfocused idle minutes override: app_key -> minutes
     "charge_limit": None,         # 50..100 or None (leave untouched)
     "profiles": [
         {"id": "normal", "name": "Normal", "builtin": True},
@@ -128,11 +244,12 @@ DEFAULT_CONFIG = {
         "sleep_minimized_apps": [],
         "sleep_minimized_delay": 30,
         "sleep_minimized_battery_only": True,
-        "sleep_minimized_mode": "sleep",  # sleep | throttle
+        "sleep_minimized_mode": "sleep",  # sleep | efficiency | throttle
         "alert_dgpu": True,
         "alert_power": True,
         "alert_ram": True,
         "alert_crash": True,
+        "alert_suspend_drain": True,
         "crash_ignore": [
             "tracker-extract", "tracker-miner", "gvfsd", "evolution", "update-notifier",
             "apport", "abrt-", "gsd-", "xdg-desktop-portal", "ibus-",
@@ -144,6 +261,7 @@ DEFAULT_CONFIG = {
         "low_bat_profile": "",          # profile id when dropping below threshold or ""
         "thaw_on_focus": True,
         "auto_freeze_idle_min": 0,      # 0 = disabled
+        "auto_freeze_mode": "sleep",    # sleep | efficiency | throttle
         "ram_alert_pct": 8,
         "pulse_apps": [],               # sleeping apps briefly woken to sync notifications
         "pulse_every_min": 5,
@@ -243,7 +361,8 @@ def boot_id():
 
 
 EMPTY_STATE = {"boot_id": "", "active_profile": "normal", "modified": False, "top_up": False,
-               "snapshot": {}, "frozen": [], "paused": [], "thawed": [], "throttled": []}
+               "snapshot": {}, "frozen": [], "efficient": [], "paused": [], "thawed": [],
+               "throttled": [], "goal": None}
 
 
 @contextmanager

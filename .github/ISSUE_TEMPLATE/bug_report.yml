@@ -1,7 +1,22 @@
 name: Bug Report
-description: Report a bug in Vatio, its GNOME Shell extension, or the system helper
+description: Report a bug in Vatio, its GNOME Shell extension, or power-daemon integration
 labels: ["bug"]
 body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Desktop App (GTK 4 / Libadwaita)
+        - GNOME Shell Extension (Quick Settings / Top Bar)
+        - Daemon / App Freezing & Throttling (cgroups / systemd)
+        - Docker Integration
+        - System Helper / Polkit / Hardware Tweaks
+        - Packaging / Installer
+        - AI Assistant / CLI
+    validations:
+      required: true
+
   - type: textarea
     id: description
     attributes:
@@ -9,24 +24,42 @@ body:
       description: Clear description of the bug and what you expected instead.
     validations:
       required: true
+
   - type: textarea
     id: reproduce
     attributes:
       label: Steps to reproduce
       placeholder: |
         1. Open Vatio Quick Settings / App...
-        2. Click...
+        2. Switch to profile / click...
         3. Observe...
+
   - type: input
     id: env
     attributes:
       label: Environment
-      placeholder: "Ubuntu 24.04 · GNOME 46 · Wayland · ThinkPad X1 / ASUS..."
+      description: Distro, GNOME version, session type (Wayland/X11), kernel, and laptop model.
+      placeholder: "Ubuntu 24.04 · GNOME 46 · Wayland · Kernel 6.8 · ASUS Vivobook / ThinkPad X1"
     validations:
       required: true
+
+  - type: checkboxes
+    id: daemons
+    attributes:
+      label: Active power / hardware daemons
+      description: Helps catch conflicts or delegation issues with existing system tools.
+      options:
+        - label: power-profiles-daemon
+        - label: tuned / tuned-ppd
+        - label: TLP / tlp-pd
+        - label: auto-cpufreq
+        - label: asusd / supergfxd
+        - label: intel-lpmd
+        - label: system76-scheduler
+
   - type: textarea
     id: logs
     attributes:
       label: Diagnostics (if relevant)
-      description: Output of `vatio status --json` or `journalctl --user -u vatio.service -n 50`
+      description: Output of `vatio --version`, `vatio status --json`, `journalctl --user -u vatio.service -n 50`, or `powerprofilesctl get`.
       render: shell

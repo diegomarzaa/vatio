@@ -5,7 +5,7 @@ PY := $(shell [ -x /usr/bin/python3 ] && echo /usr/bin/python3 || echo python3)
 .PHONY: test lint sync-icons deb ego-zip install uninstall clean
 
 test:
-	$(PY) -m py_compile vatio/*.py vatio/ui/*.py tests/*.py system/vatio-helper
+	$(PY) -m py_compile vatio/*.py vatio/providers/*.py vatio/ui/*.py tests/*.py system/vatio-helper
 	$(PY) -m unittest discover -s tests -v
 
 lint:

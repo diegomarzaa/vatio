@@ -16,21 +16,22 @@ from vatio.names import app_label  # noqa: E402
 
 LEVEL_DESC = {
     "none": "Leaves all system settings untouched",
-    "light": "Disables CPU turbo; sets Balanced profile",
-    "balanced": "Power Saver mode, no CPU turbo, Wi-Fi/audio power save, no animations",
-    "max": "Full power savings: EPP power, PCIe ASPM, PCI/USB PM, 25% brightness",
+    "light": "Balanced power profile via PowerProfiles D-Bus",
+    "balanced": "Power Saver mode via PowerProfiles D-Bus, disables Shell animations",
+    "max": "Power Saver mode, dims screen to 25%, lowers refresh rate / OLED dark mode if supported",
 }
 CONTAINER_MODES = [("keep", "Leave untouched"), ("pause_all", "Pause all"), ("pause_except", "Pause except…")]
 PANEL_MODES = [("none", "Icon only"), ("percent", "Battery percentage"), ("time", "Time remaining"),
                ("watts", "Power draw (W)"), ("watts_time", "Watts and time")]
 PANEL_SCROLL_MODES = [("none", "Do nothing"), ("profile", "Switch profile")]
 CHARGE = [(None, "No limit (100%)"), (60, "60%"), (70, "70%"), (80, "80%"), (90, "90%")]
+OLED_MODES = [(None, "Auto-detect"), (True, "OLED (dark mode saves power)"), (False, "LCD (no dark-mode saving)")]
 EFFORTS = ["low", "medium", "high", "xhigh"]
 EVERY_BAT = [(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min")]
 EVERY_AC = [(30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min")]
 MIN_DELAY = [(10, "10 s"), (30, "30 s"), (60, "1 min"), (300, "5 min")]
 IDLE = [(0, "Never"), (10, "10 min"), (20, "20 min"), (30, "30 min"), (60, "1 hour")]
-OTHERS_MODES = [("sleep", "Sleep (0% CPU)"), ("throttle", "Throttle (CPU cap)")]
+OTHERS_MODES = [("sleep", "Sleep (0% CPU)"), ("efficiency", "Efficiency (idle CPU)"), ("throttle", "Throttle (CPU cap)")]
 THROTTLE = [(5, "5%"), (10, "10%"), (20, "20%"), (30, "30%"), (50, "50%")]
 PULSE_EVERY = [(2, "2 min"), (5, "5 min"), (10, "10 min"), (15, "15 min"), (30, "30 min")]
 LOW_BAT_PCT = [(10, "10%"), (15, "15%"), (20, "20%"), (25, "25%"), (30, "30%")]
@@ -50,6 +51,7 @@ PROFILE_ICONS = [
 CSS = b"""
 .chip { border-radius: 999px; padding: 3px 10px; background: alpha(currentColor, 0.08); font-size: 0.92em; }
 .chip.sleep { background: alpha(@accent_bg_color, 0.22); }
+.chip.efficiency { background: alpha(@success_bg_color, 0.22); }
 .chip.throttle { background: alpha(@warning_bg_color, 0.22); }
 .chip.warn { background: alpha(@error_bg_color, 0.22); }
 .chip.system { background: alpha(@success_bg_color, 0.20); }
@@ -91,6 +93,7 @@ menubutton.vatio-mode-mod > button {
 .vatio-sidebar-foot { padding: 8px 14px 10px 14px; font-size: 0.88em; opacity: 0.78; }
 .vatio-sidebar-ai { margin: 6px 8px 4px 8px; padding: 6px 8px; }
 .linked > button.seg-awake:checked { background: alpha(currentColor, 0.14); }
+.linked > button.seg-efficiency:checked { background: alpha(@success_bg_color, 0.28); color: @success_color; }
 .linked > button.seg-throttle:checked { background: alpha(@warning_bg_color, 0.28); color: @warning_color; }
 .linked > button.seg-sleep:checked { background: alpha(@accent_bg_color, 0.30); color: @accent_color; }
 """
@@ -131,6 +134,7 @@ def _detailed_preview_sections(pv):
         box.append(fb)
 
     section("Will sleep", [chip(n, "weather-clear-night-symbolic", "sleep") for n in pv.get("sleep", [])])
+    section("Efficiency (idle CPU)", [chip(n, "power-profile-power-saver-symbolic", "efficiency") for n in pv.get("efficiency", [])])
     section("Will throttle", [chip(n, "speedometer-symbolic", "throttle") for n in pv.get("throttle", [])])
     section("Stay awake", [chip(n) for n in pv.get("keep", [])])
     section("Shared cgroup (untouched)",
@@ -163,11 +167,17 @@ def preview_box(pv, compact=True):
         card.append(Gtk.Label(label=" · ".join(top_bits), xalign=0, css_classes=["heading"]))
 
     summary = []
-    sl, th, sh, tw = pv.get("sleep", []), pv.get("throttle", []), pv.get("shared", []), pv.get("tweaks", [])
+    sl, ef, th, sh, tw = (
+        pv.get("sleep", []), pv.get("efficiency", []), pv.get("throttle", []),
+        pv.get("shared", []), pv.get("tweaks", []),
+    )
     ctrs = pv.get("containers", 0)
     if sl:
         summary.append(chip(f"Sleep {len(sl)} app{'s' if len(sl) != 1 else ''}",
                             "weather-clear-night-symbolic", "sleep", ", ".join(sl)))
+    if ef:
+        summary.append(chip(f"Efficiency {len(ef)} app{'s' if len(ef) != 1 else ''}",
+                            "power-profile-power-saver-symbolic", "efficiency", ", ".join(ef)))
     if th:
         summary.append(chip(f"Throttle {len(th)} app{'s' if len(th) != 1 else ''}",
                             "speedometer-symbolic", "throttle", ", ".join(th)))
@@ -244,12 +254,22 @@ def set_combo_options(row, options, current):
     row._quiet = False
 
 
+def app_image(icon_name, pixel_size=24):
+    """Build a Gtk.Image supporting both themed icon names and absolute icon file paths."""
+    icon = icon_name or "application-x-executable"
+    if isinstance(icon, str) and icon.startswith("/") and Path(icon).is_file():
+        img = Gtk.Image.new_from_file(icon)
+        img.set_pixel_size(pixel_size)
+        return img
+    return Gtk.Image.new_from_icon_name(icon)
+
+
 def switch(title, active, on_change, subtitle=None, icon=None):
     row = Adw.SwitchRow(title=title)
     if subtitle:
         row.set_subtitle(subtitle)
     if icon:
-        row.add_prefix(Gtk.Image.new_from_icon_name(icon))
+        row.add_prefix(app_image(icon))
     row.set_active(bool(active))
     row.connect("notify::active", lambda r, _p: on_change(r.get_active()))
     return row
@@ -287,10 +307,11 @@ def toggle_in(lst, key, on):
 
 
 def state_buttons(current, on_change):
-    """3-state segmented control for apps and services: awake · throttle · sleep."""
+    """4-state segmented control for apps and services: awake · efficiency · throttle · sleep."""
     box = Gtk.Box(css_classes=["linked"], valign=Gtk.Align.CENTER)
     specs = [
         ("awake", "weather-clear-symbolic", "Awake (normal)"),
+        ("efficiency", "power-profile-power-saver-symbolic", "Efficiency (idle CPU)"),
         ("throttle", "speedometer-symbolic", "Throttle (CPU cap)"),
         ("sleep", "weather-clear-night-symbolic", "Sleep (0% CPU)"),
     ]

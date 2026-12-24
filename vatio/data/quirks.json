@@ -1,0 +1,99 @@
+[
+  {
+    "id": "asus-vivobook-m3500qc",
+    "match": {
+      "sys_vendor": ["ASUSTeK COMPUTER INC."],
+      "product_name_contains": ["M3500QC"]
+    },
+    "label": "ASUS Vivobook Pro 15 OLED (M3500QC)",
+    "oled": true,
+    "charge_limit": {
+      "sysfs_only": true,
+      "note": "ASUS WMI exposes charge_control_end_threshold via sysfs; UPower 1.90.3 does not enable thresholds on this kernel driver."
+    },
+    "aspm": {
+      "safe": ["default", "powersave"],
+      "avoid": ["powersupersave"],
+      "note": "MediaTek/Realtek Wi-Fi & NVMe on AMD Renoir/Cezanne can hang under ASPM powersupersave."
+    },
+    "suspend": {
+      "mode": "s2idle",
+      "typical_drain_w": 0.3,
+      "note": "s2idle draws ~0.25–0.4 W (~0.7%/h on a 37 Wh battery). Keep RTX 3050 in D3cold before sleep."
+    },
+    "dgpu": {
+      "vendor": "NVIDIA",
+      "note": "RTX 3050 runtime D3 adds 5–8 W if woken by CUDA/display tools (e.g., GPU speech or HDMI)."
+    }
+  },
+  {
+    "id": "asus-rog-asusd",
+    "match": {
+      "sys_vendor": ["ASUSTeK COMPUTER INC."],
+      "product_name_contains": ["ROG", "Zephyrus", "Flow", "Strix", "TUF"]
+    },
+    "label": "ASUS ROG / TUF Laptop",
+    "charge_limit": {
+      "prefer": "asusd",
+      "note": "Use asusd and supergfxd when installed for platform profile, charge limit, and dGPU MUX."
+    },
+    "dgpu": {
+      "note": "supergfxd manages Integrated / Hybrid / AsusMuxDgpu transitions cleanly."
+    }
+  },
+  {
+    "id": "lenovo-thinkpad",
+    "match": {
+      "sys_vendor": ["LENOVO"],
+      "product_family_contains": ["ThinkPad"]
+    },
+    "label": "Lenovo ThinkPad",
+    "charge_limit": {
+      "prefer": "upower",
+      "note": "ThinkPad ACPI exposes both start and end charge thresholds; UPower handles them natively on GNOME 48+."
+    },
+    "suspend": {
+      "note": "Newer ThinkPads use s2idle; check BIOS Sleep State if S3 Linux mode is desired."
+    }
+  },
+  {
+    "id": "dell-xps",
+    "match": {
+      "sys_vendor": ["Dell Inc."],
+      "product_name_contains": ["XPS"]
+    },
+    "label": "Dell XPS",
+    "aspm": {
+      "avoid": ["powersupersave"],
+      "note": "Some Killer/Intel Wi-Fi cards stall under ASPM powersupersave."
+    },
+    "suspend": {
+      "note": "Check S0ix residency via turbostat if overnight s2idle drain exceeds 0.6 W."
+    }
+  },
+  {
+    "id": "framework-laptop",
+    "match": {
+      "sys_vendor": ["Framework"],
+      "product_name_contains": ["Laptop"]
+    },
+    "label": "Framework Laptop",
+    "charge_limit": {
+      "note": "EC supports custom charge thresholds via kernel cros_ec / UPower."
+    },
+    "suspend": {
+      "note": "Expansion cards (HDMI/DP/USB-A) can raise s2idle draw if they prevent USB4/PCIe sleep."
+    }
+  },
+  {
+    "id": "hp-laptop",
+    "match": {
+      "sys_vendor": ["HP", "Hewlett-Packard"],
+      "product_name_contains": ["EliteBook", "Pavilion", "Envy", "Spectre", "ProBook", "Aero"]
+    },
+    "label": "HP Laptop",
+    "suspend": {
+      "note": "Verify s2idle package C-states and ACPI wakeup devices if drain exceeds 1.5%/h."
+    }
+  }
+]

@@ -14,14 +14,15 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
 from vatio import __version__, actions, client, core, tweaks  # noqa: E402
-from vatio.config import (CONFIG_FILE, DEFAULT_PROFILE, LEVEL_LABELS, LEVELS, load_config,
-                          normalize_level, save_config)  # noqa: E402
+from vatio.config import (CONFIG_FILE, DEFAULT_PROFILE, LEVEL_LABELS, LEVELS, TASK_TEMPLATES,
+                          load_config, normalize_level, save_config)  # noqa: E402
 from vatio.monitor import profile_power_stats  # noqa: E402
 from vatio.names import app_icon, app_label  # noqa: E402
+from vatio.suspend import SuspendTracker  # noqa: E402
 from vatio.ui.prefs import show_preferences_dialog  # noqa: E402
 from vatio.ui.widgets import (CHARGE, CONTAINER_MODES, CSS, IDLE, LEVEL_DESC, LOW_BAT_PCT,
                               MIN_DELAY, OTHERS_MODES, PROFILE_ICONS, PULSE_EVERY, THROTTLE,
-                              add_search, bind_entry_autosave, button, combo, draw_curve,
+                              add_search, app_image, bind_entry_autosave, button, combo, draw_curve,
                               fmt_mem, preview_box, prompt_name_dialog, set_combo_options,
                               set_combo_quiet, state_buttons, switch, toggle_in)  # noqa: E402
 
@@ -116,13 +117,27 @@ def _cfg_mtime():
         return 0.0
 
 
+def _app_state(a):
+    return a.get("state") or (
+        "sleep" if a.get("frozen")
+        else ("efficiency" if a.get("efficient") else ("throttle" if a.get("throttled") else "awake"))
+    )
+
+
 def _app_subtitle(a):
     mem = fmt_mem(a.get("ram_mb", 0))
-    if a["frozen"]:
+    st = _app_state(a)
+    w = f"≈ {a['est_watts']:.1f} W" if a.get("est_watts", 0) >= 0.1 else ""
+    if st == "sleep":
         return f"Asleep · {mem}"
-    if a["throttled"]:
-        return f"Throttled · {mem} · {a['cpu']}% CPU"
-    return f"{mem} · {a['cpu']}% CPU"
+    if st == "efficiency":
+        parts = ["Efficiency", w, mem, f"{a['cpu']}% CPU"]
+        return " · ".join(p for p in parts if p)
+    if st == "throttle":
+        parts = ["Throttled", w, mem, f"{a['cpu']}% CPU"]
+        return " · ".join(p for p in parts if p)
+    parts = [w, mem, f"{a['cpu']}% CPU"]
+    return " · ".join(p for p in parts if p)
 
 
 class VatioWindow(Adw.ApplicationWindow):
@@ -268,6 +283,10 @@ class VatioWindow(Adw.ApplicationWindow):
         apply_act = Gio.SimpleAction.new("apply-profile", GLib.VariantType.new("s"))
         apply_act.connect("activate", lambda _a, param: self.apply(param.get_string()))
         self.add_action(apply_act)
+
+        tpl_act = Gio.SimpleAction.new("create-template", GLib.VariantType.new("s"))
+        tpl_act.connect("activate", lambda _a, param: self.new_from_template(param.get_string()))
+        self.add_action(tpl_act)
 
         self._ka_menu = Gio.Menu()
         self._ka_menu.append("Keep awake + screen off · 4h", "win.keep-awake-4h")
@@ -651,16 +670,25 @@ class VatioWindow(Adw.ApplicationWindow):
         hero_grp.add(hero_card)
         page.add(hero_grp)
 
-        # Missing system helper onboarding hint
-        if not s.get("helper_ok"):
+        # Missing system helper onboarding hint (only shown when helper is actually needed)
+        provs = s.get("providers", {})
+        needs_helper = (not provs.get("ppd_available")) or (s.get("charge_owner") == "vatio-helper (sysfs)")
+        if not s.get("helper_ok") and needs_helper:
             hg = Adw.PreferencesGroup()
             hrow = Adw.ActionRow(
                 title="System helper not installed",
-                subtitle="App sleep/throttling works now; CPU Turbo, Charge Limit, and kernel tweaks require ./install.sh.",
+                subtitle="App sleep/efficiency/throttling works now; sysfs charge-limit fallback and kernel applies require ./install.sh.",
             )
             hrow.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
             hg.add(hrow)
             page.add(hg)
+
+        # Smart per-app advice
+        self._advice_grp = Adw.PreferencesGroup(title="Recommendations")
+        self._advice_rows = []
+        self._advice_sig = None
+        self._advice_grp.set_visible(False)
+        page.add(self._advice_grp)
 
         # Top power impact apps
         self._top_grp = Adw.PreferencesGroup(title="Top power impact")
@@ -717,6 +745,30 @@ class VatioWindow(Adw.ApplicationWindow):
                 has_bat_rows = True
             if bat.get("cycles"):
                 gh.add(Adw.ActionRow(title="Charge cycles", subtitle=str(bat["cycles"])))
+                has_bat_rows = True
+            sus = s.get("suspend")
+            if sus and sus.get("latest"):
+                lat = sus["latest"]
+                est_w = lat.get("watts_avg")
+                if est_w is None and lat.get("pct_per_hour") is not None and bat.get("full_wh"):
+                    est_w = round(bat["full_wh"] * (lat["pct_per_hour"] / 100.0), 2)
+                w_part = f"≈ {est_w:.2f} W" if est_w is not None else "—"
+                p_part = f"{lat['pct_per_hour']:.1f}%/h" if lat.get("pct_per_hour") is not None else ""
+                med_w = sus.get("median_watts")
+                if med_w is None and sus.get("median_pct_per_hour") is not None and bat.get("full_wh"):
+                    med_w = round(bat["full_wh"] * (sus["median_pct_per_hour"] / 100.0), 2)
+                med_part = f" · median {med_w:.2f} W ({sus['count']} sleeps)" if med_w is not None else ""
+                sub_txt = f"Last ({lat['hours']:.1f}h in {lat.get('mem_sleep', 's2idle')}): {w_part}"
+                if p_part:
+                    sub_txt += f" · {p_part}"
+                sub_txt += med_part
+                srow = Adw.ActionRow(title="Suspend drain", subtitle=sub_txt)
+                if lat.get("abnormal"):
+                    lbl = Gtk.Label(label="High", valign=Gtk.Align.CENTER, css_classes=["pill-badge", "impact-high"])
+                    srow.add_suffix(lbl)
+                det_btn = button("Details", self._show_suspend_dialog, "flat")
+                srow.add_suffix(det_btn)
+                gh.add(srow)
                 has_bat_rows = True
             if has_bat_rows:
                 page.add(gh)
@@ -777,6 +829,10 @@ class VatioWindow(Adw.ApplicationWindow):
         self._hero_sub.set_text(" · ".join(x for x in (state_txt, nv_txt) if x))
 
         mods = []
+        g = s.get("goal")
+        if g and g.get("active"):
+            warn = f" · {g['warning']}" if g.get("warning") else ""
+            mods.append(f"Goal {g['target_label']} · budget ≤ {g['budget_w']:.1f} W (tier {g['tier']}){warn}")
         if s.get("top_up"):
             mods.append("Charging to 100% this time")
         if s.get("work_mode"):
@@ -791,7 +847,8 @@ class VatioWindow(Adw.ApplicationWindow):
 
         # Concise hero action bar (Pause rules moved to Automation; only Resume shows when paused)
         act_sig = (s.get("active") != "normal" or s.get("modified"),
-                   s.get("can_top_up"), s.get("top_up"), s.get("work_mode"), s.get("rules_paused_min", 0) > 0)
+                   s.get("can_top_up"), s.get("top_up"), s.get("work_mode"),
+                   s.get("rules_paused_min", 0) > 0, bool(g and g.get("active")), bool(bat.get("on_battery")))
         if getattr(self, "_hero_act_sig", None) != act_sig:
             self._hero_act_sig = act_sig
             while (ch := self._hero_actions.get_first_child()) is not None:
@@ -806,6 +863,14 @@ class VatioWindow(Adw.ApplicationWindow):
             if act_sig[0]:
                 add_pill("Restore Normal", lambda: self.run_action({"type": "apply_profile", "profile": "normal"},
                                                                      "Restored to Normal"))
+            if g and g.get("active"):
+                add_pill("Cancel Goal", lambda: self.run_action({"type": "cancel_goal"}, "Battery goal cancelled"), True)
+            elif bat.get("on_battery"):
+                gmb = Gtk.MenuButton(label="Reach a time", halign=Gtk.Align.START,
+                                     css_classes=["vatio-hero-btn"],
+                                     tooltip_text="Continuously adjust power to last until a target time")
+                gmb.set_popover(self._build_goal_popover(gmb))
+                self._hero_actions.append(gmb)
             if s.get("top_up"):
                 add_pill("Restore charge limit", lambda: self.run_action({"type": "top_up", "enabled": False},
                                                                            "Charge limit restored"))
@@ -826,6 +891,24 @@ class VatioWindow(Adw.ApplicationWindow):
                 add_pill("Resume rules", lambda: self.run_action({"type": "pause_rules", "minutes": 0},
                                                                    "Rules resumed"))
 
+        # Smart advice
+        adv_list = s.get("advice", [])
+        adv_sig = tuple((a["id"], a["title"]) for a in adv_list)
+        if getattr(self, "_advice_sig", None) != adv_sig:
+            self._advice_sig = adv_sig
+            for r in self._advice_rows:
+                self._advice_grp.remove(r)
+            self._advice_rows = []
+            self._advice_grp.set_visible(bool(adv_list))
+            for item in adv_list:
+                row = Adw.ActionRow(title=escape(item["title"]), subtitle=escape(item["body"]))
+                row.add_prefix(Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
+                if item.get("action") and item.get("action_label"):
+                    ab = button(item["action_label"], lambda act=item["action"]: self.run_action(act, "Applied"), "suggested-action")
+                    row.add_suffix(ab)
+                self._advice_grp.add(row)
+                self._advice_rows.append(row)
+
         # Top 4 active apps
         fg_active = [a for a in s.get("apps", []) if not a["frozen"] and (
             a.get("kind") == "app" or a.get("cpu", 0) > 0 or a.get("impact") != "low" or a.get("ram_mb", 0) >= 50)]
@@ -843,7 +926,7 @@ class VatioWindow(Adw.ApplicationWindow):
                 self._top_rows.append(r)
             for a in top_apps:
                 row = Adw.ActionRow(title=escape(a["label"]))
-                row.add_prefix(Gtk.Image.new_from_icon_name(a.get("icon") or app_icon(a["key"])))
+                row.add_prefix(app_image(a.get("icon") or app_icon(a["key"])))
                 badge = Gtk.Label(valign=Gtk.Align.CENTER, css_classes=["pill-badge"])
                 row.add_suffix(badge)
                 btns = state_buttons("awake", lambda st, k=a["key"]: self._set_app_state(k, st))
@@ -868,7 +951,7 @@ class VatioWindow(Adw.ApplicationWindow):
                 badge.set_text(imp.capitalize())
                 badge.set_css_classes(["pill-badge", f"impact-{imp}"])
             if self._fresh(f"a:{a['key']}"):
-                btns.set_state("sleep" if a["frozen"] else ("throttle" if a["throttled"] else "awake"))
+                btns.set_state(_app_state(a))
 
         # Curve
         has_curve = any(time.time() - s_[0] < 3600 for s_ in self.power_samples)
@@ -894,6 +977,57 @@ class VatioWindow(Adw.ApplicationWindow):
                 self._periph_grp.add(row)
                 self._periph_rows.append(row)
 
+    def _build_goal_popover(self, btn):
+        pop = Gtk.Popover()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                      margin_top=10, margin_bottom=10, margin_start=10, margin_end=10)
+        box.append(Gtk.Label(label="Stretch battery until:", xalign=0, css_classes=["heading"]))
+        presets = Gtk.Box(spacing=6)
+        for lbl, mins in (("+2h", 120), ("+4h", 240), ("+6h", 360)):
+            b = Gtk.Button(label=lbl)
+            b.connect("clicked", lambda _b, m=mins: (
+                pop.popdown(),
+                self.run_action({"type": "set_goal", "target": str(m)}, f"Goal set (+{m // 60}h)"),
+            ))
+            presets.append(b)
+        box.append(presets)
+
+        row = Gtk.Box(spacing=6)
+        entry = Gtk.Entry(placeholder_text="HH:MM (e.g. 19:00)", width_chars=14)
+
+        def go_custom(*_):
+            txt = entry.get_text().strip()
+            if txt:
+                pop.popdown()
+                self.run_action({"type": "set_goal", "target": txt}, f"Goal set for {txt}")
+
+        entry.connect("activate", go_custom)
+        go_btn = Gtk.Button(label="Start", css_classes=["suggested-action"])
+        go_btn.connect("clicked", go_custom)
+        row.append(entry)
+        row.append(go_btn)
+        box.append(row)
+        pop.set_child(box)
+        return pop
+
+    def _show_suspend_dialog(self):
+        diag = SuspendTracker.diagnostics()
+        lines = [
+            f"Sleep mode: {diag['mem_sleep']}",
+            f"RAM: {diag['ram_gb']} GB · Swap: {diag['swap_gb']} GB",
+            f"Secure Boot: {'enabled' if diag['secure_boot'] else ('disabled' if diag['secure_boot'] is False else 'unknown')}",
+            diag["suspend_then_hibernate_note"],
+        ]
+        if diag["enabled_wakeups"]:
+            lines.append(f"Enabled ACPI wakeups: {', '.join(diag['enabled_wakeups'][:10])}")
+        if diag["tools"]:
+            lines.append("\nDiagnostic commands:\n" + "\n".join(diag["tools"]))
+        d = Adw.AlertDialog(heading="Suspend Drain Diagnostics", body="\n".join(lines))
+        d.add_response("ok", "Close")
+        d.set_default_response("ok")
+        d.set_close_response("ok")
+        d.present(self)
+
     # ------------------------------------------------------------ Page 2: Profiles
 
     def _build_profiles_page(self):
@@ -901,10 +1035,19 @@ class VatioWindow(Adw.ApplicationWindow):
         hb = Adw.HeaderBar()
         cur_btn = Gtk.Button(label="Save live state", tooltip_text="Save current apps, containers, and tweaks as a profile")
         cur_btn.connect("clicked", lambda *_: self.prompt_save_current())
+
+        tpl_menu = Gio.Menu()
+        for tid, tpl in TASK_TEMPLATES.items():
+            mi = Gio.MenuItem.new(tpl["name"], None)
+            mi.set_action_and_target_value("win.create-template", GLib.Variant.new_string(tid))
+            tpl_menu.append_item(mi)
+        tpl_btn = Gtk.MenuButton(label="Templates", menu_model=tpl_menu, tooltip_text="Create profile from a task template")
+
         add_btn = Gtk.Button(child=Adw.ButtonContent(icon_name="list-add-symbolic", label="New"),
                              tooltip_text="New profile (Ctrl+N)")
         add_btn.connect("clicked", lambda *_: self.new_profile())
         hb.pack_end(add_btn)
+        hb.pack_end(tpl_btn)
         hb.pack_end(cur_btn)
         tv.add_top_bar(hb)
         tv.add_top_bar(self._make_banner())
@@ -979,7 +1122,8 @@ class VatioWindow(Adw.ApplicationWindow):
         lvl = normalize_level(p.get("level", "none"))
         bits = [LEVEL_LABELS.get(lvl, "")]
         if p.get("freeze_others"):
-            verb = "throttles" if p.get("others_mode") == "throttle" else "sleeps"
+            om = p.get("others_mode", "sleep")
+            verb = "throttles" if om == "throttle" else ("puts in Efficiency" if om == "efficiency" else "sleeps")
             keep = ", ".join(app_label(k) for k in p.get("keep_apps", [])) or "none"
             bits.append(f"keep {keep} ({verb} others)")
         elif p.get("freeze_apps"):
@@ -1034,6 +1178,18 @@ class VatioWindow(Adw.ApplicationWindow):
         self.save()
         self.refresh_profiles()
         self.edit_profile(p)
+
+    def new_from_template(self, tid):
+        tpl = TASK_TEMPLATES.get(tid)
+        if not tpl:
+            return
+        p = copy.deepcopy(tpl["profile"])
+        p["id"] = actions.unique_id(self.cfg, tid)
+        self.cfg["profiles"].append(p)
+        self.save()
+        self.select_page("profiles")
+        self.edit_profile(p)
+        self.toast(f"Created profile from template \"{tpl['name']}\"")
 
     def edit_profile(self, p):
         page = Adw.PreferencesPage()
@@ -1154,6 +1310,9 @@ class VatioWindow(Adw.ApplicationWindow):
         self.app_switches(svc, svcs, svc_lst, save=psave,
                           on_change=lambda: svc.set_subtitle(f"{len(svc_lst)} selected" if svc_lst else "None"))
         ga.add(svc)
+        ga.add(combo("Auto-idle unfocused apps", IDLE, p.get("auto_freeze_idle_min", 0),
+                     lambda v: (p.__setitem__("auto_freeze_idle_min", v), psave()),
+                     "Overrides global idle timeout while this profile is active (0 = use global)"))
         page.add(ga)
 
         # --- Docker
@@ -1207,10 +1366,19 @@ class VatioWindow(Adw.ApplicationWindow):
         gt.set_header_suffix(reset_all_btn)
 
         helper = tweaks.helper_available()
+        owners = tweaks.ownership_map()
+        adv_kernel_ok = bool(self.cfg.get("advanced_kernel_tweaks", False))
         adv_exp = Adw.ExpanderRow(title="Advanced",
-                                  subtitle="Wi-Fi, ASPM, PCI, USB, audio, and kernel",
+                                  subtitle="Kernel power settings",
                                   expanded=bool(self.cfg.get("show_advanced")))
         self.adv_widgets.append(adv_exp)
+
+        if tweaks.hardware_available("bluetooth") and "bluetooth" not in owners:
+            gt.add(switch(
+                "Turn off Bluetooth if unused", p.get("bluetooth_if_unused", False),
+                lambda v: (p.__setitem__("bluetooth_if_unused", v), psave()),
+                "Only turns Bluetooth off when no mouse, keyboard, or audio device is connected",
+            ))
 
         def build_options(key, meta, lvl_val):
             opts = [(True, "On"), (False, "Off")] if meta["kind"] == "bool" else list(meta["choices"])
@@ -1223,7 +1391,7 @@ class VatioWindow(Adw.ApplicationWindow):
             lvl_map = LEVELS.get(normalize_level(p.get("level", "none")), {})
             cur = p.setdefault("tweaks", {})
             adv_over = 0
-            for key, meta, row, undo_btn in tweak_specs:
+            for key, meta, row, undo_btn, owner in tweak_specs:
                 lvl_val = lvl_map.get(key)
                 if lvl_val is None and key in cur and cur[key] is None:
                     cur.pop(key, None)
@@ -1231,16 +1399,19 @@ class VatioWindow(Adw.ApplicationWindow):
                 sel = "__level__" if key not in cur else ("__none__" if cur[key] is None else cur[key])
                 set_combo_options(row, opts, sel)
                 is_over = key in cur
-                undo_btn.set_visible(is_over)
+                undo_btn.set_visible(is_over and not owner)
                 if meta["advanced"] and is_over:
                     adv_over += 1
-                if meta["backend"] == "root" and not helper:
+                if owner:
+                    row.set_subtitle(f"Managed by {owner}")
+                    row.set_sensitive(False)
+                elif meta["backend"] == "root" and not helper:
                     row.set_subtitle("Custom · requires system helper" if is_over else "Requires system helper")
                 elif is_over:
                     row.set_subtitle("Custom override")
                 else:
                     row.set_subtitle("")
-            adv_sub = "Wi-Fi, ASPM, PCI, USB, audio, and kernel"
+            adv_sub = "Kernel power knobs (opt-in)" if adv_kernel_ok else "Audit-only (opt in under Preferences → System)"
             if adv_over:
                 adv_sub += f" · {adv_over} custom"
             adv_exp.set_subtitle(adv_sub)
@@ -1250,8 +1421,12 @@ class VatioWindow(Adw.ApplicationWindow):
 
         sync_ref["fn"] = sync_tweak_rows
 
+        adv_added = 0
         for key, meta in tweaks.TWEAKS.items():
-            if not tweaks.available(key):
+            if not tweaks.hardware_available(key):
+                continue
+            owner = owners.get(key)
+            if meta.get("audit_only") and not adv_kernel_ok and not owner:
                 continue
 
             def set_tw(v, key=key):
@@ -1270,8 +1445,18 @@ class VatioWindow(Adw.ApplicationWindow):
             undo_btn.connect("clicked", lambda _b, key=key: (p.setdefault("tweaks", {}).pop(key, None),
                                                              sync_tweak_rows(), psave()))
             row.add_suffix(undo_btn)
-            tweak_specs.append((key, meta, row, undo_btn))
-            (adv_exp.add_row if meta["advanced"] else gt.add)(row)
+            tweak_specs.append((key, meta, row, undo_btn, owner))
+            if meta["advanced"]:
+                adv_exp.add_row(row)
+                adv_added += 1
+            else:
+                gt.add(row)
+
+        if adv_added == 0:
+            adv_exp.add_row(Adw.ActionRow(
+                title="Kernel knobs are audit-only by default",
+                subtitle="Inspect or enable low-risk kernel tweaks in Preferences → System",
+            ))
 
         sync_tweak_rows()
         gt.add(adv_exp)
@@ -1457,9 +1642,9 @@ class VatioWindow(Adw.ApplicationWindow):
         bg = [a for a in apps_list if a["kind"] != "app"]
         for a, _grp, is_exp in [*[(x, self._apps_grp, False) for x in fg],
                                 *[(x, self._svc_grp, True) for x in bg]]:
-            cur_st = "sleep" if a["frozen"] else ("throttle" if a["throttled"] else "awake")
+            cur_st = _app_state(a)
             row = Adw.ActionRow(title=escape(a["label"]))
-            row.add_prefix(Gtk.Image.new_from_icon_name(a.get("icon") or app_icon(a["key"])))
+            row.add_prefix(app_image(a.get("icon") or app_icon(a["key"])))
             imp = a.get("impact", "low")
             badge = Gtk.Label(label=imp.capitalize(), valign=Gtk.Align.CENTER,
                               css_classes=["pill-badge", f"impact-{imp}"] if imp != "low" else ["pill-badge"])
@@ -1543,14 +1728,17 @@ class VatioWindow(Adw.ApplicationWindow):
             return
         apps_all = s.get("apps", [])
         fg_apps = [a for a in apps_all if a.get("kind") == "app"]
-        n_throt = sum(1 for a in fg_apps if a.get("throttled") and not a.get("frozen"))
-        n_sleep = sum(1 for a in fg_apps if a.get("frozen"))
+        n_eff = sum(1 for a in fg_apps if _app_state(a) == "efficiency")
+        n_throt = sum(1 for a in fg_apps if _app_state(a) == "throttle")
+        n_sleep = sum(1 for a in fg_apps if _app_state(a) == "sleep")
         counts = [f"{len(fg_apps)} app{'s' if len(fg_apps) != 1 else ''}"]
+        if n_eff:
+            counts.append(f"{n_eff} efficiency")
         if n_throt:
             counts.append(f"{n_throt} throttled")
         if n_sleep:
             counts.append(f"{n_sleep} asleep")
-        self._apps_grp.set_description(f"{' · '.join(counts)} — Sleep = 0% CPU keeping state · Throttle = CPU cap")
+        self._apps_grp.set_description(f"{' · '.join(counts)} — Sleep = 0% CPU · Efficiency = idle CPU · Throttle = cap")
 
         for a in apps_all:
             rec = self._app_rows.get(a["key"])
@@ -1568,7 +1756,7 @@ class VatioWindow(Adw.ApplicationWindow):
                 rec["row"].add_css_class("vatio-row-asleep")
             else:
                 rec["row"].remove_css_class("vatio-row-asleep")
-            cur_st = "sleep" if a["frozen"] else ("throttle" if a["throttled"] else "awake")
+            cur_st = _app_state(a)
             rec["state"] = cur_st
             if self._fresh(f"a:{a['key']}"):
                 rec["btns"].set_state(cur_st)
@@ -1612,7 +1800,7 @@ class VatioWindow(Adw.ApplicationWindow):
             if flt == "active":
                 return st == "awake"
             if flt == "held":
-                return st in ("throttle", "sleep")
+                return st in ("efficiency", "throttle", "sleep")
             return True
 
         fg_vis, bg_vis, dk_vis = False, False, False
@@ -1727,14 +1915,18 @@ class VatioWindow(Adw.ApplicationWindow):
             threading.Thread(target=work, daemon=True).start()
 
         charge_ok = tweaks.charge_limit_supported()
-        if not charge_ok:
+        charge_owner = tweaks.charge_limit_owner()
+        charge_conflict = tweaks.managed_by("charge_limit")
+        if charge_conflict:
+            charge_sub = f"Managed by {charge_conflict}"
+        elif not charge_ok:
             charge_sub = "Not supported by this laptop's firmware/driver"
-        elif not tweaks.helper_available():
-            charge_sub = "Requires system helper"
+        elif charge_owner == "vatio-helper (sysfs)" and not tweaks.helper_available():
+            charge_sub = "Requires system helper (sysfs fallback)"
         else:
-            charge_sub = None
+            charge_sub = f"Owner: {charge_owner}"
         charge_row = combo("Charge limit", CHARGE, c.get("charge_limit"), set_charge, charge_sub)
-        charge_row.set_sensitive(charge_ok)
+        charge_row.set_sensitive(charge_ok and not charge_conflict)
         gb.add(charge_row)
 
         unplug_opts = [("__none__", "Do nothing"), ("__suggest__", "Suggest a profile")] + [
@@ -1779,9 +1971,11 @@ class VatioWindow(Adw.ApplicationWindow):
         # App behavior
         ga = Adw.PreferencesGroup(title="App Behavior")
         ga.add(switch("Wake apps when focused", m.get("thaw_on_focus"), lambda v: setm("thaw_on_focus", v)))
-        ga.add(combo("Sleep idle apps", IDLE, m.get("auto_freeze_idle_min", 0),
+        ga.add(combo("Idle unfocused apps", IDLE, m.get("auto_freeze_idle_min", 0),
                      lambda v: setm("auto_freeze_idle_min", v),
                      "Runs on battery while a saving profile is active"))
+        ga.add(combo("Idle auto-action", OTHERS_MODES, m.get("auto_freeze_mode", "sleep"),
+                     lambda v: setm("auto_freeze_mode", v)))
         ga.add(combo("CPU throttle limit", THROTTLE, c.get("throttle_pct", 10), lambda v: setc("throttle_pct", v),
                      "CPU quota used when throttling apps in profiles, menu, or on minimize"))
         page.add(ga)

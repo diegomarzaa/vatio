@@ -21,8 +21,10 @@ def call(action):
     try:
         return _call("Call", GLib.Variant("(s)", (json.dumps(action),))).unpack()[0] or None
     except GLib.Error:
-        if action.get("type") in ("dismiss_alert", "write_context", "work_screen_off", "cancel_work_screen_off",
-                                  "pause_rules", "top_up"):
+        if action.get("type") in (
+            "dismiss_alert", "write_context", "work_screen_off", "cancel_work_screen_off",
+            "pause_rules", "top_up", "set_goal", "cancel_goal", "test_tweak",
+        ):
             return "Vatio service is not running"
         from vatio import actions
         return actions.execute(action)
@@ -53,6 +55,34 @@ def preview(profile):
         from vatio import core
         from vatio.config import load_config
         return core.preview(profile, load_config(), core.scan_units(), core.list_containers())
+
+
+def doctor_report():
+    """Fetch full integration report via daemon, or build locally if daemon offline."""
+    try:
+        return json.loads(_call("Doctor", timeout=10000).unpack()[0])
+    except (GLib.Error, ValueError):
+        from vatio import doctor
+        return doctor.run_doctor()
+
+
+def kernel_audit():
+    """Fetch kernel power audit via daemon, or run locally if offline."""
+    try:
+        return json.loads(_call("Audit", timeout=10000).unpack()[0])
+    except (GLib.Error, ValueError):
+        from vatio import audit
+        return audit.run_audit()
+
+
+def test_tweak(key, value):
+    """Run an A/B battery experiment for `(key, value)` via daemon (falls back locally)."""
+    try:
+        return json.loads(_call("TestTweak", GLib.Variant("(ss)", (key, json.dumps(value))), timeout=60000)
+                          .unpack()[0])
+    except (GLib.Error, ValueError):
+        from vatio.experiments import ExperimentRunner
+        return ExperimentRunner().run(key, value)
 
 
 def set_window_active(active):

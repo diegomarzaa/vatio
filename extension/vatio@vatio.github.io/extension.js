@@ -54,6 +54,30 @@ function fmtMinutes(mins) {
     return `${mins}m`;
 }
 
+class ScrollMenuSection extends PopupMenu.PopupMenuSection {
+    constructor() {
+        super();
+        this.box.y_expand = false;
+        this.actor = new St.ScrollView({
+            style_class: 'vatio-menu-scroll vfade',
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.AUTOMATIC,
+            overlay_scrollbars: true,
+            enable_mouse_scrolling: true,
+            x_expand: true,
+            y_expand: false,
+            child: this.box,
+        });
+        this.actor._delegate = this;
+        this.actor.clip_to_allocation = true;
+    }
+
+    setMaxHeight(px) {
+        this.actor.style = `max-height: ${Math.max(220, Math.round(px))}px;`;
+        this.actor.queue_relayout();
+    }
+}
+
 const KeepItem = GObject.registerClass(
 class KeepItem extends PopupMenu.PopupMenuItem {
     _init(text, cb, iconName = null, extraButtons = []) {
@@ -120,9 +144,10 @@ class NoticeItem extends PopupMenu.PopupBaseMenuItem {
     }
 });
 
-// 3-state app row: Awake · Throttle · Sleep. Keeps the menu open on click.
+// 4-state app row: Awake · Efficiency · Throttle · Sleep. Keeps the menu open on click.
 const STATES = [
     ['awake', 'weather-clear-symbolic', 'Awake', 'vatio-seg-awake'],
+    ['efficiency', 'power-profile-power-saver-symbolic', 'Efficiency', 'vatio-seg-efficiency'],
     ['throttle', 'speedometer-symbolic', 'Throttle', 'vatio-seg-throttle'],
     ['sleep', 'weather-clear-night-symbolic', 'Sleep', 'vatio-seg-sleep'],
 ];
@@ -237,6 +262,40 @@ class ProfileItem extends PopupMenu.PopupMenuItem {
     }
 });
 
+// Single-row pinned footer so Assistant and Open Vatio never clip off bottom of Quick Settings.
+const FooterItem = GObject.registerClass(
+class FooterItem extends PopupMenu.PopupBaseMenuItem {
+    _init(onAssistant, onSettings) {
+        super._init({reactive: false, can_focus: false, style_class: 'vatio-footer-item'});
+        const box = new St.BoxLayout({style_class: 'vatio-footer', x_expand: true});
+
+        const makeBtn = (iconName, labelText, cb) => {
+            const inner = new St.BoxLayout({style_class: 'vatio-footer-btn-box', x_align: Clutter.ActorAlign.CENTER});
+            inner.add_child(new St.Icon({icon_name: iconName, icon_size: 15, y_align: Clutter.ActorAlign.CENTER}));
+            inner.add_child(new St.Label({text: labelText, y_align: Clutter.ActorAlign.CENTER}));
+            const b = new St.Button({
+                child: inner,
+                style_class: 'vatio-footer-btn',
+                can_focus: true,
+                track_hover: true,
+                x_expand: true,
+            });
+            b.connect('clicked', () => cb());
+            return b;
+        };
+
+        this.assistantBtn = makeBtn('utilities-terminal-symbolic', 'Assistant', onAssistant);
+        this.settingsBtn = makeBtn('preferences-system-symbolic', 'Open Vatio', onSettings);
+        box.add_child(this.assistantBtn);
+        box.add_child(this.settingsBtn);
+        this.add_child(box);
+    }
+
+    setShowAssistant(show) {
+        this.assistantBtn.visible = !!show;
+    }
+});
+
 function chip(text, icon, kind) {
     const box = new St.BoxLayout({style_class: `vatio-chip vatio-chip-${kind}`});
     if (icon)
@@ -249,6 +308,17 @@ function names(list, max = 3) {
     if (list.length <= max)
         return list.join(', ');
     return `${list.slice(0, max).join(', ')} +${list.length - max}`;
+}
+
+function safeRemoveAll(section) {
+    if (!section)
+        return;
+    for (let p = section; p; p = p._parent)
+        p._activeMenuItem = null;
+    const top = section._getTopMenu?.();
+    if (top)
+        top._activeMenuItem = null;
+    section.removeAll();
 }
 
 // ---------------------------------------------------------------- hosts (Quick Settings or Top Bar)
@@ -352,17 +422,19 @@ class QuickHost {
             this.ind.panelLabel.visible = false;
             return;
         }
-        t.checked = s.active !== 'normal' || !!s.modified || !!s.work_mode;
+        t.checked = s.active !== 'normal' || !!s.modified || !!s.work_mode || !!s.goal?.active;
         const w = s.battery?.on_battery && typeof s.battery?.watts === 'number'
             ? ` · ${s.battery.watts.toFixed(1)} W` : '';
-        if (s.work_mode && s.active === 'normal' && !s.modified) {
+        if (s.goal?.active) {
+            t.subtitle = `Goal ${s.goal.target_label}${w}`;
+        } else if (s.work_mode && s.active === 'normal' && !s.modified) {
             t.subtitle = s.work_mode_min > 0 ? `Awake · ${fmtMinutes(s.work_mode_min)}` : 'Keep Awake';
         } else {
             t.subtitle = `${s.short_mode_label || s.mode_label}${w}`;
         }
         this.menu.setHeader(gicon, 'Vatio', s.summary);
         this.ind.dot.gicon = gicon;
-        this.ind.dot.visible = s.icon !== 'normal' || !!s.work_mode || !!s.top_up || !!s.panel_text;
+        this.ind.dot.visible = s.icon !== 'normal' || !!s.work_mode || !!s.top_up || !!s.panel_text || !!s.goal?.active;
         this.ind.panelLabel.text = s.panel_text || '';
         this.ind.panelLabel.visible = !!s.panel_text;
     }
@@ -406,6 +478,7 @@ class Controller {
         this._host = kind === 'quick' ? new QuickHost(this) : new PanelHost(this, this.uuid);
         this._sig = {};
         this._buildMenu(this._host.menu);
+        this._syncScrollHeight();
         this._host.menu.connectObject('open-state-changed', (_m, open) => this._onOpen(open), this);
         if (this._state)
             this._render(this._state);
@@ -413,7 +486,17 @@ class Controller {
             this._setOffline();
     }
 
+    _syncScrollHeight() {
+        if (!this._scrollSection)
+            return;
+        const monH = Main.layoutManager.primaryMonitor?.height ?? 900;
+        const ratio = this._host?.kind === 'quick' ? 0.42 : 0.68;
+        this._scrollSection.setMaxHeight(monH * ratio);
+    }
+
     _onOpen(open) {
+        if (open)
+            this._syncScrollHeight();
         if (!this._proxy)
             return;
         if (open) {
@@ -490,6 +573,9 @@ class Controller {
     // ------------------------------------------------------------ menu structure
 
     _buildMenu(m) {
+        this._scrollSection = new ScrollMenuSection();
+        const sc = this._scrollSection;
+
         this._summaryItem = new PopupMenu.PopupMenuItem('…', {reactive: false, can_focus: false});
         this._summaryItem.label.add_style_class_name('vatio-summary');
         this._noticeItem = new NoticeItem(
@@ -499,23 +585,23 @@ class Controller {
         this._offlineItem = new PopupMenu.PopupMenuItem('Vatio service is stopped · Start');
         this._offlineItem.connect('activate', () => this._startDaemon());
         this._contextSection = new PopupMenu.PopupMenuSection();
-        [this._summaryItem, this._noticeItem, this._offlineItem].forEach(i => m.addMenuItem(i));
-        m.addMenuItem(this._contextSection);
+        [this._summaryItem, this._noticeItem, this._offlineItem].forEach(i => sc.addMenuItem(i));
+        sc.addMenuItem(this._contextSection);
 
         this._sepContext = new PopupMenu.PopupSeparatorMenuItem();
-        m.addMenuItem(this._sepContext);
+        sc.addMenuItem(this._sepContext);
         this._profilesSection = new PopupMenu.PopupMenuSection();
-        m.addMenuItem(this._profilesSection);
+        sc.addMenuItem(this._profilesSection);
         this._previewItem = new PopupMenu.PopupBaseMenuItem({reactive: false, can_focus: false});
         this._previewBox = new St.Widget({
             layout_manager: new Clutter.FlowLayout({column_spacing: 6, row_spacing: 6, snap_to_grid: false}),
             x_expand: true, style_class: 'vatio-preview',
         });
         this._previewItem.add_child(this._previewBox);
-        m.addMenuItem(this._previewItem);
+        sc.addMenuItem(this._previewItem);
 
         this._sep2 = new PopupMenu.PopupSeparatorMenuItem();
-        m.addMenuItem(this._sep2);
+        sc.addMenuItem(this._sep2);
 
         this._appsSub = new PopupMenu.PopupSubMenuMenuItem('Apps');
         this._dockerSub = new PopupMenu.PopupSubMenuMenuItem('Docker');
@@ -525,16 +611,16 @@ class Controller {
             sub.menu.actor.vscrollbar_policy = St.PolicyType.AUTOMATIC;
             sub.menu.actor.hscrollbar_policy = St.PolicyType.NEVER;
             sub.menu._needsScrollbar = () => true;
-            m.addMenuItem(sub);
+            sc.addMenuItem(sub);
         }
         this._togglesSection = new PopupMenu.PopupMenuSection();
-        m.addMenuItem(this._togglesSection);
+        sc.addMenuItem(this._togglesSection);
 
         this._sep3 = new PopupMenu.PopupSeparatorMenuItem();
-        m.addMenuItem(this._sep3);
+        sc.addMenuItem(this._sep3);
         this._screenItem = new PopupMenu.PopupImageMenuItem('Turn Off Screen', 'video-display-symbolic');
         this._screenItem.connect('activate', () => this._call({type: 'screen_off'}));
-        m.addMenuItem(this._screenItem);
+        sc.addMenuItem(this._screenItem);
 
         this._keepAwakeSub = new PopupMenu.PopupSubMenuMenuItem('Keep Awake', true);
         this._keepAwakeSub.icon.icon_name = 'alarm-symbolic';
@@ -548,15 +634,17 @@ class Controller {
             it.connect('activate', () => this._call({type: 'work_screen_off', minutes: mins, blank}));
             this._keepAwakeSub.menu.addMenuItem(it);
         }
-        m.addMenuItem(this._keepAwakeSub);
+        sc.addMenuItem(this._keepAwakeSub);
 
-        this._sep4 = new PopupMenu.PopupSeparatorMenuItem();
-        m.addMenuItem(this._sep4);
-        this._aiItem = new PopupMenu.PopupImageMenuItem('Assistant', 'utilities-terminal-symbolic');
-        this._aiItem.connect('activate', () => this._open('assistant'));
-        this._settingsItem = new PopupMenu.PopupImageMenuItem('Open Vatio', 'preferences-system-symbolic');
-        this._settingsItem.connect('activate', () => this._open('settings'));
-        [this._aiItem, this._settingsItem].forEach(i => m.addMenuItem(i));
+        m.addMenuItem(sc);
+
+        this._sepFooter = new PopupMenu.PopupSeparatorMenuItem();
+        m.addMenuItem(this._sepFooter);
+        this._footerItem = new FooterItem(
+            () => this._open('assistant'),
+            () => this._open('settings'),
+        );
+        m.addMenuItem(this._footerItem);
     }
 
     _onlineItems() {
@@ -570,8 +658,8 @@ class Controller {
             [this._togglesSection, true],
             [this._sep3, true],
             [this._screenItem, true],
-            [this._sep4, true],
-            [this._settingsItem, true],
+            [this._sepFooter, true],
+            [this._footerItem, true],
         ];
     }
 
@@ -604,13 +692,13 @@ class Controller {
         this._previewItem.visible = false;
         this._dockerSub.visible = false;
         this._keepAwakeSub.visible = false;
-        this._aiItem.visible = false;
-        this._contextSection.removeAll();
+        safeRemoveAll(this._contextSection);
         this._onlineItems().forEach(([i]) => (i.visible = false));
-        this._sep4.visible = true;
-        this._settingsItem.visible = true;
-        this._profilesSection.removeAll();
-        this._togglesSection.removeAll();
+        this._sepFooter.visible = true;
+        this._footerItem.visible = true;
+        this._footerItem.setShowAssistant(false);
+        safeRemoveAll(this._profilesSection);
+        safeRemoveAll(this._togglesSection);
         this._sig = {};
         this._host.update({online: false, panel_text: '', active: 'normal', mode_label: 'Stopped',
             summary: '', icon: 'normal'}, this.icons.normal);
@@ -719,7 +807,7 @@ class Controller {
         // measures exact target height before starting its open animation.
         this._offlineItem.visible = false;
         this._onlineItems().forEach(([i, show]) => (i.visible = show));
-        this._aiItem.visible = !!s.ai;
+        this._footerItem.setShowAssistant(!!s.ai);
         this._keepAwakeSub.visible = !s.work_mode;
         this._dockerSub.visible = s.containers.length > 0;
         this._summaryItem.label.text = s.summary;
@@ -739,11 +827,20 @@ class Controller {
     }
 
     _renderContext(s) {
-        const sig = `${s.can_top_up}|${s.top_up}|${s.work_mode}|${s.work_mode_min}|${s.rules_paused_min}|${s.profile_expires_min}`;
+        const gSig = s.goal?.active ? `${s.goal.target_label}:${s.goal.budget_w}` : '';
+        const sig = `${s.can_top_up}|${s.top_up}|${s.work_mode}|${s.work_mode_min}|${s.rules_paused_min}|${s.profile_expires_min}|${gSig}`;
         if (sig === this._sig.context)
             return;
         this._sig.context = sig;
-        this._contextSection.removeAll();
+        safeRemoveAll(this._contextSection);
+        if (s.goal?.active) {
+            const cancelBtn = rowButton('window-close-symbolic', () => this._call({type: 'cancel_goal'}), 'Cancel goal');
+            this._contextSection.addMenuItem(new KeepItem(
+                `Goal ${s.goal.target_label} · ≤ ${s.goal.budget_w.toFixed(1)} W`,
+                () => this._open('page:overview'),
+                'preferences-system-time-symbolic',
+                [cancelBtn]));
+        }
         if (s.top_up) {
             this._contextSection.addMenuItem(new KeepItem(
                 'Charging to 100% · Restore limit',
@@ -782,10 +879,10 @@ class Controller {
     }
 
     _renderProfiles(s) {
-        const sig = JSON.stringify(s.profiles) + (s.suggestion?.id ?? '') + `${s.active}|${s.modified}`;
+        const sig = JSON.stringify(s.profiles) + (s.suggestion?.id ?? '') + `${s.active === 'custom'}|${s.modified}`;
         if (sig !== this._sig.profiles) {
             this._sig.profiles = sig;
-            this._profilesSection.removeAll();
+            safeRemoveAll(this._profilesSection);
             this._profileItems = {};
             if (s.modified) {
                 const btns = [];
@@ -871,6 +968,8 @@ class Controller {
                 chips.push(chip(pv.hours ? `${pv.watts} · ≈ ${pv.hours}` : pv.watts, 'battery-good-symbolic', 'energy'));
             if (pv.sleep.length)
                 chips.push(chip(`Sleep ${names(pv.sleep)}`, 'weather-clear-night-symbolic', 'sleep'));
+            if (pv.efficiency?.length)
+                chips.push(chip(`Efficiency ${names(pv.efficiency)}`, 'power-profile-power-saver-symbolic', 'efficiency'));
             if (pv.throttle.length)
                 chips.push(chip(`Throttle ${names(pv.throttle)}`, 'speedometer-symbolic', 'throttle'));
             if (pv.containers)
@@ -900,7 +999,7 @@ class Controller {
         const sig = s.toggles.map(t => t.key).join();
         if (sig !== this._sig.toggles) {
             this._sig.toggles = sig;
-            this._togglesSection.removeAll();
+            safeRemoveAll(this._togglesSection);
             this._toggleItems = {};
             for (const t of s.toggles) {
                 const it = new KeepSwitch(t.label, t.value);
@@ -929,7 +1028,7 @@ class Controller {
         if (sig !== this._sig.apps) {
             this._sig.apps = sig;
             const menu = this._appsSub.menu;
-            menu.removeAll();
+            safeRemoveAll(menu);
             this._appItems = {};
             let kind = 'app';
             for (const a of s.apps) {
@@ -946,19 +1045,27 @@ class Controller {
             const it = this._appItems[a.key];
             if (!it)
                 continue;
+            const st = a.state ?? (a.frozen ? 'sleep' : a.efficient ? 'efficiency' : a.throttled ? 'throttle' : 'awake');
             const alert = !a.frozen && a.impact === 'high';
+            const wTxt = (a.est_watts ?? 0) >= 0.1 ? `${a.est_watts.toFixed(1)} W` : '';
             const hint = a.shared ? `with ${a.shared}`
-                : a.frozen ? 'asleep'
-                    : a.throttled ? 'throttled'
-                        : alert ? `High · ${a.cpu}%`
-                            : (a.cpu >= 1 ? `${a.cpu}%` : '');
+                : st === 'sleep' ? 'asleep'
+                    : st === 'efficiency' ? (wTxt ? `eco · ${wTxt}` : 'efficiency')
+                        : st === 'throttle' ? (wTxt ? `cap · ${wTxt}` : 'throttled')
+                            : alert ? (wTxt ? `${wTxt} · ${a.cpu}%` : `High · ${a.cpu}%`)
+                                : (wTxt ? `≈ ${wTxt}` : (a.cpu >= 1 ? `${a.cpu}%` : ''));
             it.setHint(hint, alert);
             if (this._fresh(`a:${a.key}`))
-                it.setState(a.frozen ? 'sleep' : a.throttled ? 'throttle' : 'awake');
+                it.setState(st);
         }
         const asleep = s.apps.filter(a => a.frozen).length;
-        const slow = s.apps.filter(a => a.throttled && !a.frozen).length;
-        const bits = [asleep ? `${asleep} asleep` : '', slow ? `${slow} throttled` : ''].filter(Boolean);
+        const eff = s.apps.filter(a => !a.frozen && a.efficient).length;
+        const slow = s.apps.filter(a => !a.frozen && !a.efficient && a.throttled).length;
+        const bits = [
+            asleep ? `${asleep} asleep` : '',
+            eff ? `${eff} eco` : '',
+            slow ? `${slow} throttled` : '',
+        ].filter(Boolean);
         this._appsSub.label.text = bits.length ? `Apps · ${bits.join(' · ')}` : 'Apps';
     }
 
@@ -979,7 +1086,7 @@ class Controller {
         if (sig !== this._sig.docker) {
             this._sig.docker = sig;
             const menu = this._dockerSub.menu;
-            menu.removeAll();
+            safeRemoveAll(menu);
             this._dockerItems = {};
             this._dockerGroupItems = {};
             this._dockerAllItem = new KeepSwitch('All containers', true);
@@ -1101,6 +1208,8 @@ class Controller {
         this._previewTimer = null;
         this._state = null;
         this._sig = null;
+        this._scrollSection = null;
+        this._footerItem = null;
         this._profileItems = null;
         this._toggleItems = null;
         this._appItems = null;

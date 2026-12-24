@@ -35,3 +35,6 @@ version = { attr = "vatio.__version__" }
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["vatio*"]
+
+[tool.setuptools.package-data]
+vatio = ["data/*.json"]

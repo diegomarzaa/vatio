@@ -1,16 +1,46 @@
 name: Feature Request
-description: Suggest an enhancement, hardware support, or UX improvement
+description: Propose a new capability, integration with an existing power daemon, or UX improvement
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Vatio follows an **orchestrate, don't reinvent** philosophy (see `ROADMAP.md`): if an existing Linux daemon or desktop API already handles a setting well, we prefer integrating with it over duplicating it.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - App freezing / throttling / Efficiency mode
+        - Measurement & power telemetry
+        - Goal / task-based profiles & automation
+        - Integration with existing daemon (PPD, TuneD, TLP, UPower, asusd, etc.)
+        - Display / hardware support
+        - UI / UX / GNOME Quick Settings
+        - Packaging / distro support
+    validations:
+      required: true
+
   - type: textarea
     id: problem
     attributes:
-      label: What problem would this solve?
+      label: What problem or use case does this solve?
+      description: Describe the real-world scenario (e.g. battery drain during lectures, background Electron apps, suspend drain).
     validations:
       required: true
+
   - type: textarea
     id: proposal
     attributes:
       label: Proposed behavior or UX
+      description: How should it work from the user's point of view?
     validations:
       required: true
+
+  - type: input
+    id: upstream
+    attributes:
+      label: Existing Linux tool, daemon, or D-Bus API (optional)
+      description: If something already solves part of this (e.g. UPower, Mutter DisplayConfig, intel-lpmd, app-powerd), link or name it here.
+      placeholder: "e.g. org.freedesktop.UPower.PowerProfiles, supergfxctl, ..."
